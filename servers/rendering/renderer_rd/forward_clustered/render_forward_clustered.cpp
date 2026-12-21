@@ -2780,6 +2780,10 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 
 	if (rb_data.is_valid()) {
 		_render_buffers_debug_draw(p_render_data);
+		if ((get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBES || get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_COVERAGE) && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
+			Ref<RendererRD::GI::HDDAGI> hddagi = rb->get_custom_data(RB_SCOPE_HDDAGI);
+			hddagi->debug_screen_probes(rb, get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_COVERAGE);
+		}
 		if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
 			Ref<RendererRD::GI::HDDAGI> hddagi = rb->get_custom_data(RB_SCOPE_HDDAGI);
 			hddagi->debug_draw(rb, p_render_data->scene_data->view_projection, p_render_data->scene_data->view_eye_offset, p_render_data->scene_data->cam_transform);

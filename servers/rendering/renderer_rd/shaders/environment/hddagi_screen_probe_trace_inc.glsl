@@ -396,10 +396,11 @@ bool query_endpoint_radiance(vec3 camera_relative_endpoint, vec3 endpoint_normal
 
 #if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 
-bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_view, out vec3 r_radiance, out float r_hit_distance, out float r_hit_cell_size) {
+bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_view, out vec3 r_radiance, out float r_hit_distance, out float r_hit_cell_size, out uint r_trace_source) {
 	r_hit_distance = 0.0;
 	r_hit_cell_size = 0.0;
 	r_radiance = vec3(0.0);
+	r_trace_source = 2u;
 	vec2 origin_uv = (vec2(origin_position) + 0.5) / vec2(params.screen_size);
 	vec3 origin_view = compute_view_position(vec3(origin_uv, origin_depth));
 	ray_direction_view = normalize(ray_direction_view);
@@ -414,9 +415,11 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 #ifdef MODE_DIRECTIONAL_RAYS
 	vec3 endpoint_view;
 	vec3 endpoint_normal_view;
-	if (trace_screen_detail(origin_view, ray_direction_view, SCREEN_PROBE_DETAIL_TRACE_MAX_DISTANCE, endpoint_view, endpoint_normal_view) &&
-			query_endpoint_radiance(camera_basis * endpoint_view, camera_basis * faceforward(endpoint_normal_view, ray_direction_view, endpoint_normal_view), r_radiance)) {
-		return true;
+	if (trace_screen_detail(origin_view, ray_direction_view, SCREEN_PROBE_DETAIL_TRACE_MAX_DISTANCE, endpoint_view, endpoint_normal_view)) {
+		r_trace_source = 0u;
+		if (query_endpoint_radiance(camera_basis * endpoint_view, camera_basis * faceforward(endpoint_normal_view, ray_direction_view, endpoint_normal_view), r_radiance)) {
+			return true;
+		}
 	}
 #endif
 	vec3 ray_direction = trace_direction_world;
@@ -448,8 +451,19 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	if (!(dominant_normal > 1e-6)) {
 		return false;
 	}
+#ifdef MODE_SPECULAR_TRACE
 	vec3 ray_bias = hddagi_normal / dominant_normal;
+#endif
+#ifdef MODE_DIRECTIONAL_RAYS
+	vec3 primary_view_ray_direction = scene_data.projection[params.view_index][3][3] == 0.0 ? normalize(origin_view) : vec3(0.0, 0.0, -1.0);
+	vec3 primary_ray_direction = camera_basis * primary_view_ray_direction;
+	primary_ray_direction.y *= hddagi.y_mult;
+	vec3 camera_ray_bias = -primary_ray_direction;
+	camera_ray_bias /= max(abs(camera_ray_bias.x), max(abs(camera_ray_bias.y), abs(camera_ray_bias.z)));
+	start_cell += camera_ray_bias * params.normal_bias;
+#else
 	start_cell += ray_bias * params.normal_bias;
+#endif
 #ifdef MODE_SPECULAR_TRACE
 	vec3 rigid_offset = camera_basis * origin_view - params.specular_rigid_bounds.xyz;
 	if (params.specular_rigid_bounds.w > 0.0 && dot(rigid_offset, rigid_offset) <= params.specular_rigid_bounds.w && dot(origin_normal, ray_direction_view) > 0.0) {
@@ -565,6 +579,9 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	}
 	r_radiance = light * hddagi.cascades[hit_cascade].exposure_normalization;
 	bool radiance_valid = !any(isnan(r_radiance)) && !any(isinf(r_radiance)) && !any(lessThan(r_radiance, vec3(0.0)));
+	if (radiance_valid && r_trace_source == 2u) {
+		r_trace_source = 1u;
+	}
 	return radiance_valid;
 }
 

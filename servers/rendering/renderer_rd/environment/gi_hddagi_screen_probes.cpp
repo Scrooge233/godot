@@ -92,6 +92,8 @@ void clear_screen_probe_svgf(const Ref<RenderSceneBuffersRD> &p_render_buffers, 
 } // namespace
 
 void GI::disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers) {
+	p_render_buffers->clear_context(SNAME("hddagi_screen_probe_debug"));
+	p_render_buffers->clear_context(RB_SCOPE_HDDAGI_SCREEN_PROBE_TRACE);
 	if (p_render_buffers->has_custom_data(RB_SCOPE_GI)) {
 		Ref<RenderBuffersGI> rbgi = p_render_buffers->get_custom_data(RB_SCOPE_GI);
 		if (rbgi->screen_probe_scene_data_ubo.is_valid()) {
@@ -111,6 +113,8 @@ void GI::disable_hddagi_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers
 	}
 	Ref<HDDAGI> hddagi = p_render_buffers->get_custom_data(RB_SCOPE_HDDAGI);
 	hddagi->screen_probe_history_initialized = false;
+	hddagi->screen_probe_debug_coverage_valid = false;
+	hddagi->screen_probe_trace_source_valid = false;
 }
 
 void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const RID *p_normal_roughness_slices, const RID *p_receiver_flags_slices, const RID *p_hiz_slices, const RID *p_previous_screen_color_slices, const RID *p_previous_screen_depth_slices, bool p_previous_screen_color_valid, Size2i p_hiz_size, uint32_t p_hiz_mip_count, bool p_detail_trace, float p_exposure_normalization, float p_ibl_exposure_normalization, float p_normal_bias) {
@@ -150,7 +154,11 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		return;
 	}
 
-	const bool uniform_placement_jitter = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter");
+	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	const RSE::ViewportDebugDraw debug_draw_mode = scene_render->get_debug_draw_mode();
+	const bool screen_probe_debug = debug_draw_mode == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBES || debug_draw_mode == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_COVERAGE;
+	const bool trace_source_debug = debug_draw_mode == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_SCREEN_PROBE_COVERAGE;
+	const bool uniform_placement_jitter = !screen_probe_debug && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter");
 	const int probe_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_spacing"), 16, 32);
 	const Size2i probe_atlas_size((internal_size.x + probe_size - 1) / probe_size, (internal_size.y + probe_size - 1) / probe_size);
 	const uint64_t maximum_texture_size = rd->limit_get(RD::LIMIT_MAX_TEXTURE_SIZE_2D);
@@ -177,6 +185,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	const bool guided = importance_sampling && candidate_count == 1;
 	const bool combined_trace = importance_sampling && candidate_count > 1;
 	const auto accumulate_mode = guided ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE_GUIDED : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE;
+	const auto trace_source_mode = combined_trace ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IMPORTANCE_MULTISAMPLE_SOURCE_DEBUG :
+			(guided ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_GUIDED_SOURCE_DEBUG :
+					(candidate_count > 1 ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_MULTISAMPLE_SOURCE_DEBUG : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_SOURCE_DEBUG));
 	if (importance_requested && !importance_sampling) {
 		WARN_PRINT_ONCE("HDDAGI importance sampling is unavailable; using uniform directional sampling.");
 	}
@@ -194,7 +205,15 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 
 	RendererRD::TextureStorage *texture_storage = RendererRD::TextureStorage::get_singleton();
 	RendererRD::MaterialStorage *material_storage = RendererRD::MaterialStorage::get_singleton();
-	RendererSceneRenderRD *scene_render = RendererSceneRenderRD::get_singleton();
+	hddagi->screen_probe_debug_coverage_valid = false;
+	hddagi->screen_probe_trace_source_valid = false;
+	hddagi->screen_probe_trace_source_valid = false;
+	if (!screen_probe_debug) {
+		render_buffers->clear_context(SNAME("hddagi_screen_probe_debug"));
+	}
+	if (!trace_source_debug) {
+		render_buffers->clear_context(RB_SCOPE_HDDAGI_SCREEN_PROBE_TRACE);
+	}
 
 	bool hiz_available = p_hiz_slices != nullptr && p_hiz_size == internal_size && p_hiz_mip_count > 0;
 	for (uint32_t v = 0; v < view_count && hiz_available; v++) {
@@ -534,6 +553,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	push_constant.flags = (detail_trace ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE) : 0u) |
 			(history_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_HISTORY_VALID) : 0u) |
 			(uniform_placement_jitter ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_UNIFORM_PLACEMENT_JITTER) : 0u) |
+			(screen_probe_debug ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_CDF_DEBUG) : 0u) |
 			detail_trace_quality_flags;
 	push_constant.normal_bias = p_normal_bias;
 	push_constant.sky_mode = screen_probe_sky_mode;
@@ -581,6 +601,47 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	uint32_t view_flags[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	const HDDAGIShader::ScreenProbeMode directional_irradiance_mode = HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IRRADIANCE;
 	const HDDAGIShader::ScreenProbeMode resolve_mode = adaptive ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_ADAPTIVE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE;
+	const HDDAGIShader::ScreenProbeMode debug_resolve_mode = svgf_active ?
+			(adaptive ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE_DEBUG : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_DEBUG) :
+			(adaptive ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_ADAPTIVE_DEBUG : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_DEBUG);
+	RID debug_coverage[RendererSceneRender::MAX_RENDER_VIEWS];
+	RID trace_source_counts[RendererSceneRender::MAX_RENDER_VIEWS];
+	HDDAGIShader::ScreenProbeMode trace_dispatch_mode[RendererSceneRender::MAX_RENDER_VIEWS];
+	bool debug_coverage_valid = screen_probe_debug && probe_pipelines[debug_resolve_mode].is_valid();
+	if (screen_probe_debug) {
+		const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT;
+		bool matches = render_buffers->has_texture(SNAME("hddagi_screen_probe_debug"), RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE);
+		if (matches) {
+			const RD::TextureFormat format = render_buffers->get_texture_format(SNAME("hddagi_screen_probe_debug"), RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE);
+			matches = format.format == RD::DATA_FORMAT_R8_UNORM && format.width == uint32_t(resolve_size.x) && format.height == uint32_t(resolve_size.y) && format.array_layers == view_count && render_buffers->get_texture(SNAME("hddagi_screen_probe_debug"), RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE).is_valid();
+		}
+		if (!matches) {
+			render_buffers->clear_context(SNAME("hddagi_screen_probe_debug"));
+			render_buffers->create_texture(SNAME("hddagi_screen_probe_debug"), RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE, RD::DATA_FORMAT_R8_UNORM, usage, RD::TEXTURE_SAMPLES_1, resolve_size, view_count);
+		}
+		for (uint32_t v = 0; v < view_count; v++) {
+			debug_coverage[v] = render_buffers->get_texture_slice(SNAME("hddagi_screen_probe_debug"), RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE, v, 0);
+		}
+	}
+	bool trace_source_debug_valid = trace_source_debug && probe_pipelines[trace_source_mode].is_valid();
+	if (trace_source_debug) {
+		const StringName debug_scope = RB_SCOPE_HDDAGI_SCREEN_PROBE_TRACE;
+		const uint32_t usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+		bool matches = render_buffers->has_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS);
+		if (matches) {
+			const RD::TextureFormat format = render_buffers->get_texture_format(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS);
+			matches = format.format == RD::DATA_FORMAT_R32_UINT && format.width == uint32_t(physical_probe_size.x) && format.height == uint32_t(physical_probe_size.y) && format.array_layers == view_count && render_buffers->get_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS).is_valid();
+		}
+		if (!matches) {
+			render_buffers->clear_context(debug_scope);
+			render_buffers->create_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS, RD::DATA_FORMAT_R32_UINT, usage, RD::TEXTURE_SAMPLES_1, physical_probe_size, view_count);
+		}
+		for (uint32_t v = 0; v < view_count; v++) {
+			trace_source_counts[v] = render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS, v, 0);
+			trace_source_debug_valid = trace_source_debug_valid && trace_source_counts[v].is_valid();
+		}
+	}
+	trace_source_debug_valid = trace_source_debug_valid && probe_pipelines[trace_source_mode].is_valid();
 	bool svgf_sets_valid = true;
 	RD::TextureView packed_ambient_view;
 	packed_ambient_view.format_override = RD::DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32;
@@ -685,6 +746,10 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 9, rbgi->screen_probe_scene_data_ubo),
 		};
 		LocalVector<RD::Uniform> accumulate_uniforms(directional_trace_uniforms);
+		trace_dispatch_mode[v] = trace_source_debug_valid ? trace_source_mode : directional_trace_mode;
+		if (trace_source_debug_valid) {
+			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 32, trace_source_counts[v]));
+		}
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, hddagi->voxel_data));
@@ -715,9 +780,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		} else {
 			accumulate_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[accumulate_mode], 0, accumulate_uniforms);
 		}
-		directional_trace_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[directional_trace_mode], 0, directional_trace_uniforms);
+		directional_trace_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[trace_dispatch_mode[v]], 0, directional_trace_uniforms);
 		directional_trace_sky_sets[v] = uniform_set_cache->get_cache(
-				probe_shaders[directional_trace_mode], 1,
+				probe_shaders[trace_dispatch_mode[v]], 1,
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, sky_texture),
 				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, linear_mipmap_sampler));
 
@@ -753,12 +818,22 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, receiver_luminance));
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, receiver_geometry));
 
-		resolve_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[resolve_mode], 0, resolve_uniforms);
+		const bool debug_resolve_available = screen_probe_debug && probe_pipelines[debug_resolve_mode].is_valid() && debug_coverage[v].is_valid();
+		debug_coverage_valid = debug_coverage_valid && debug_resolve_available;
+		const bool debug_resolve_without_svgf = !svgf_active && debug_resolve_available;
+		if (debug_resolve_without_svgf) {
+			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, debug_coverage[v]));
+		}
+		resolve_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[debug_resolve_without_svgf ? debug_resolve_mode : resolve_mode], 0, resolve_uniforms);
 		if (svgf_active) {
 			svgf_view_z[v] = render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBE_DENOISER, RB_TEX_HDDAGI_SCREEN_PROBE_DENOISER_VIEW_Z, surface_layer, 0);
-			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, svgf_normal_roughness[v]));
-			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, svgf_view_z[v]));
-			svgf_resolve_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[svgf_resolve_mode], 0, resolve_uniforms);
+			LocalVector<RD::Uniform> svgf_resolve_uniforms(resolve_uniforms);
+			svgf_resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, svgf_normal_roughness[v]));
+			svgf_resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, svgf_view_z[v]));
+			if (debug_resolve_available) {
+				svgf_resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 17, debug_coverage[v]));
+			}
+			svgf_resolve_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[debug_resolve_available ? debug_resolve_mode : svgf_resolve_mode], 0, svgf_resolve_uniforms);
 		}
 		LocalVector<RD::Uniform> apply_uniforms = {
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, resolved_radiance[v]),
@@ -880,6 +955,11 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	}
 
 	rd->draw_command_begin_label("HDDAGI Screen Probes");
+	if (trace_source_debug_valid) {
+		for (uint32_t v = 0; v < view_count; v++) {
+			rd->texture_clear(trace_source_counts[v], Color(0, 0, 0, 0), 0, 1, 0, 1);
+		}
+	}
 	// A list barrier would carry the previous pass's bindings into the next pass.
 	auto dispatch_probes = [&](HDDAGIShader::ScreenProbeMode p_mode, RID p_set, Size2i p_groups, const HDDAGIShader::ScreenProbePushConstant &p_constants, RID p_sky_set = RID()) {
 		RD::ComputeListID list = rd->compute_list_begin();
@@ -926,7 +1006,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		if (interleaved) {
 			trace_groups.y /= 4;
 		}
-		dispatch_probes(directional_trace_mode, directional_trace_sets[v], trace_groups, push_constant, directional_trace_sky_sets[v]);
+		dispatch_probes(trace_dispatch_mode[v], directional_trace_sets[v], trace_groups, push_constant, directional_trace_sky_sets[v]);
 		if (!combined_trace) {
 			RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Accumulate");
 			dispatch_probes(accumulate_mode, accumulate_sets[v], physical_probe_size, push_constant);
@@ -940,12 +1020,22 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		resolve_push_constant.history_depth_tolerance = 0.02f;
 		resolve_push_constant.spatial_depth_tolerance_scale = 0.02f;
 		resolve_push_constant.history_normal_threshold = 0.35f;
-		dispatch_probes(svgf_active ? svgf_resolve_mode : resolve_mode, svgf_active ? svgf_resolve_sets[v] : resolve_sets[v], pixel_groups(resolve_size), resolve_push_constant);
+		const bool debug_resolve_available = screen_probe_debug && probe_pipelines[debug_resolve_mode].is_valid() && debug_coverage[v].is_valid();
+		dispatch_probes(debug_resolve_available ? debug_resolve_mode : (svgf_active ? svgf_resolve_mode : resolve_mode), svgf_active ? svgf_resolve_sets[v] : resolve_sets[v], pixel_groups(resolve_size), resolve_push_constant);
 
 		if (!svgf_active) {
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply");
 			dispatch_probes(raw_apply_mode, apply_sets[v], pixel_groups(internal_size), push_constant);
 			RENDER_TIMESTAMP("HDDAGI Screen Probe Apply End");
+		}
+	}
+	hddagi->screen_probe_debug_coverage_valid = debug_coverage_valid;
+	hddagi->screen_probe_trace_source_valid = trace_source_debug_valid;
+	if (screen_probe_debug && !debug_coverage_valid) {
+		for (uint32_t v = 0; v < view_count; v++) {
+			if (debug_coverage[v].is_valid()) {
+				rd->texture_clear(debug_coverage[v], Color(0, 0, 0, 0), 0, 1, 0, 1);
+			}
 		}
 	}
 	if (svgf_active) {

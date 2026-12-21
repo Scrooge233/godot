@@ -3446,6 +3446,14 @@ void GI::init(SkyRD *p_sky) {
 		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ADAPTIVE_SPAWN\n");
 		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_ADAPTIVE\n");
 		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_SVGF_PREPARE\n#define MODE_ADAPTIVE\n");
+		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_DEBUG_OUTPUT\n");
+		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_SVGF_PREPARE\n#define MODE_DEBUG_OUTPUT\n");
+		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_ADAPTIVE\n#define MODE_DEBUG_OUTPUT\n");
+		screen_probe_modes.push_back("\n#define MODE_RESOLVE\n#define MODE_SVGF_PREPARE\n#define MODE_ADAPTIVE\n#define MODE_DEBUG_OUTPUT\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n#define MODE_TRACE_SOURCE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n#define MODE_MULTISAMPLE\n#define MODE_TRACE_SOURCE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_TRACE\n#define MODE_GUIDED\n#define MODE_TRACE_SOURCE\n");
+		screen_probe_modes.push_back("\n#define MODE_DIRECTIONAL_ACCUMULATE\n#define MODE_DIRECTIONAL_TRACE_IMPORTANCE\n#define MODE_MULTISAMPLE\n#define MODE_TRACE_SOURCE\n");
 		DEV_ASSERT(screen_probe_modes.size() == HDDAGIShader::SCREEN_PROBE_MODE_MAX);
 
 		String screen_probe_defines;
@@ -3462,6 +3470,8 @@ void GI::init(SkyRD *p_sky) {
 			const HDDAGIShader::ScreenProbeMode svgf_modes[] = {
 				HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF,
 				HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE,
+				HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_DEBUG,
+				HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE_DEBUG,
 				HDDAGIShader::SCREEN_PROBE_MODE_APPLY_SVGF,
 				HDDAGIShader::SCREEN_PROBE_MODE_APPLY_SVGF_AO,
 				HDDAGIShader::SCREEN_PROBE_MODE_SPECULAR_TRACE_EMITTERS,
@@ -3619,6 +3629,21 @@ void GI::init(SkyRD *p_sky) {
 	{
 		Vector<String> versions;
 		versions.push_back("");
+		versions.push_back("\n#define MODE_ADAPTIVE\n");
+		versions.push_back("\n#define MODE_TRACE_SOURCE\n");
+		versions.push_back("\n#define MODE_ADAPTIVE\n#define MODE_TRACE_SOURCE\n");
+		hddagi_shader.screen_probe_debug.initialize(versions);
+		hddagi_shader.screen_probe_debug_shader = hddagi_shader.screen_probe_debug.version_create();
+		for (int i = 0; i < 4; i++) {
+			hddagi_shader.screen_probe_debug_shader_version[i] = hddagi_shader.screen_probe_debug.version_get_shader(hddagi_shader.screen_probe_debug_shader, i);
+			if (hddagi_shader.screen_probe_debug_shader_version[i].is_valid()) {
+				hddagi_shader.screen_probe_debug_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.screen_probe_debug_shader_version[i]);
+			}
+		}
+	}
+	{
+		Vector<String> versions;
+		versions.push_back("");
 		versions.push_back("\n#define USE_MULTIVIEW\n");
 		hddagi_shader.debug_probes.initialize(versions);
 		hddagi_shader.debug_probes.set_variant_enabled(HDDAGIShader::PROBE_DEBUG_PROBES_MULTIVIEW, RD::get_singleton()->has_feature(RD::SUPPORTS_MULTIVIEW));
@@ -3693,6 +3718,9 @@ void GI::free() {
 	}
 	if (hddagi_shader.debug_shader.is_valid()) {
 		hddagi_shader.debug.version_free(hddagi_shader.debug_shader);
+	}
+	if (hddagi_shader.screen_probe_debug_shader.is_valid()) {
+		hddagi_shader.screen_probe_debug.version_free(hddagi_shader.screen_probe_debug_shader);
 	}
 
 	if (hddagi_shader.preprocess_shader.is_valid()) {

@@ -46,6 +46,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_light_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_preprocess.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_screen_probe.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/hddagi_screen_probe_debug.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_gi.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/voxel_gi_debug.glsl.gen.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_buffer_custom_data_rd.h"
@@ -56,6 +57,7 @@
 #define RB_SCOPE_GI SNAME("rbgi")
 #define RB_SCOPE_HDDAGI SNAME("hddagi")
 #define RB_SCOPE_HDDAGI_SCREEN_PROBES SNAME("hddagi_screen_probes")
+#define RB_SCOPE_HDDAGI_SCREEN_PROBE_TRACE SNAME("hddagi_screen_probe_trace")
 #define RB_SCOPE_HDDAGI_SPECULAR_REFLECTIONS SNAME("hddagi_specular_reflections")
 #define RB_TEX_HDDAGI_SPECULAR_RAW SNAME("raw")
 #define RB_TEX_HDDAGI_SPECULAR_NORMAL_ROUGHNESS SNAME("normal_roughness")
@@ -93,6 +95,9 @@
 #define RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_IRRADIANCE SNAME("directional_irradiance")
 #define RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT_U32 SNAME("directional_ambient_u32")
 #define RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT SNAME("directional_ambient")
+#define RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE SNAME("coverage")
+#define RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT SNAME("debug_output")
+#define RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS SNAME("trace_source_counts")
 
 #define RB_TEX_HDDAGI_SCREEN_PROBE_DENOISER_NORMAL_ROUGHNESS SNAME("normal_roughness")
 #define RB_TEX_HDDAGI_SCREEN_PROBE_DENOISER_VIEW_Z SNAME("view_z")
@@ -383,6 +388,20 @@ private:
 		RID debug_shader_version;
 		RID debug_pipeline;
 
+		HddagiScreenProbeDebugShaderRD screen_probe_debug;
+		RID screen_probe_debug_shader;
+		RID screen_probe_debug_shader_version[4];
+		RID screen_probe_debug_pipeline[4];
+
+		struct ScreenProbeDebugPushConstant {
+			int32_t screen_size[2];
+			int32_t probe_count[2];
+			int32_t probe_size;
+			uint32_t diffuse_shift;
+			uint32_t mode;
+			uint32_t pad;
+		};
+
 		enum ProbeDebugMode {
 			PROBE_DEBUG_PROBES,
 			PROBE_DEBUG_PROBES_MULTIVIEW,
@@ -559,6 +578,14 @@ private:
 			SCREEN_PROBE_MODE_ADAPTIVE_SPAWN,
 			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_ADAPTIVE,
 			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE,
+			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_ADAPTIVE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_RESOLVE_SVGF_ADAPTIVE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_SOURCE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_MULTISAMPLE_SOURCE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_GUIDED_SOURCE_DEBUG,
+			SCREEN_PROBE_MODE_DIRECTIONAL_IMPORTANCE_MULTISAMPLE_SOURCE_DEBUG,
 			SCREEN_PROBE_MODE_MAX,
 		};
 
@@ -580,6 +607,7 @@ private:
 				FLAG_INTERLEAVED_SPECULAR = 1u << 10u,
 				FLAG_SPECULAR_CHECKERBOARD = 1u << 11u,
 				FLAG_EMITTER_HISTORY_VALID = 1u << 12u,
+				FLAG_CDF_DEBUG = 1u << 13u,
 			};
 
 			int32_t screen_size[2];
@@ -911,6 +939,8 @@ public:
 		uint32_t version = 0;
 		uint32_t render_pass = 0;
 		bool screen_probe_history_initialized = false;
+		bool screen_probe_debug_coverage_valid = false;
+		bool screen_probe_trace_source_valid = false;
 		bool screen_probe_emitters_written = false;
 		Size2i screen_probe_history_screen_size;
 		uint32_t screen_probe_history_view_count = 0;
@@ -941,6 +971,7 @@ public:
 		void update_cascades();
 		void debug_draw(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform);
 		void debug_probes(RID p_framebuffer, uint32_t p_view_count, const Projection *p_camera_with_transforms);
+		void debug_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_show_coverage);
 
 		RID get_lightprobe_diffuse_texture() {
 			if (using_probe_filter) {

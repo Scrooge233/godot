@@ -347,7 +347,8 @@ vec4 specular_trace_ray(ivec2 screen_position, float origin_depth, vec3 origin_n
 		vec3 world_radiance;
 		float world_distance;
 		float cell_size;
-		if (trace_hddagi_radiance(screen_position, origin_depth, origin_normal, ray_direction, world_radiance, world_distance, cell_size)) {
+		uint unused_trace_source;
+		if (trace_hddagi_radiance(screen_position, origin_depth, origin_normal, ray_direction, world_radiance, world_distance, cell_size, unused_trace_source)) {
 			vec3 sample_position;
 			float refined_distance;
 			float border_distance;

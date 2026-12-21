@@ -30,6 +30,7 @@
 
 #include "servers/rendering/renderer_rd/effects/copy_effects.h"
 #include "servers/rendering/renderer_rd/environment/gi.h"
+#include "core/config/project_settings.h"
 #include "servers/rendering/renderer_rd/storage_rd/material_storage.h"
 #include "servers/rendering/renderer_rd/storage_rd/render_scene_buffers_rd.h"
 #include "servers/rendering/renderer_rd/storage_rd/texture_storage.h"
@@ -144,4 +145,112 @@ void GI::HDDAGI::debug_probes(RID p_framebuffer, uint32_t p_view_count, const Pr
 	RD::get_singleton()->draw_list_draw(draw_list, false, total_probes, total_points);
 	RD::get_singleton()->draw_list_end();
 	RD::get_singleton()->draw_command_end_label();
+}
+
+void GI::HDDAGI::debug_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_show_coverage) {
+	ERR_FAIL_COND(p_render_buffers.is_null());
+	const uint32_t view_count = p_render_buffers->get_view_count();
+	ERR_FAIL_COND(view_count == 0 || view_count > RendererSceneRender::MAX_RENDER_VIEWS);
+	RD *rd = RD::get_singleton();
+	const Size2i screen_size = p_render_buffers->get_internal_size();
+	const StringName debug_scope = SNAME("hddagi_screen_probe_debug");
+	const StringName trace_scope = RB_SCOPE_HDDAGI_SCREEN_PROBE_TRACE;
+	const uint32_t debug_usage = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	bool debug_output_matches = p_render_buffers->has_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT);
+	if (debug_output_matches) {
+		const RD::TextureFormat format = p_render_buffers->get_texture_format(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT);
+		debug_output_matches = format.format == RD::DATA_FORMAT_R16G16B16A16_SFLOAT && format.width == uint32_t(screen_size.x) && format.height == uint32_t(screen_size.y) && format.array_layers == view_count && p_render_buffers->get_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT).is_valid();
+	}
+	if (!debug_output_matches) {
+		if (p_render_buffers->has_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT)) {
+			const bool has_coverage = p_render_buffers->has_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE);
+			RD::TextureFormat coverage_format;
+			if (has_coverage) {
+				coverage_format = p_render_buffers->get_texture_format(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE);
+			}
+			p_render_buffers->clear_context(debug_scope);
+			if (has_coverage) {
+				p_render_buffers->create_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE, coverage_format.format, RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT, RD::TEXTURE_SAMPLES_1, Size2i(coverage_format.width, coverage_format.height), coverage_format.array_layers);
+			}
+		}
+		p_render_buffers->create_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT, RD::DATA_FORMAT_R16G16B16A16_SFLOAT, debug_usage, RD::TEXTURE_SAMPLES_1, screen_size, view_count);
+	}
+	const RID debug_output = p_render_buffers->get_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT);
+	const bool show_trace_source = p_show_coverage;
+	const bool valid = screen_probe_history_initialized && (!p_show_coverage || screen_probe_trace_source_valid) && p_render_buffers->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT) &&
+			p_render_buffers->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_SURFACE) &&
+			p_render_buffers->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_RADIANCE) &&
+			(show_trace_source ? p_render_buffers->has_texture(trace_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS) : p_render_buffers->has_texture(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE)) && debug_output.is_valid();
+	const int probe_size = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/screen_probe_spacing"), 16, 32);
+	const Size2i probe_count((screen_size.x + probe_size - 1) / probe_size, (screen_size.y + probe_size - 1) / probe_size);
+	const bool adaptive = p_render_buffers->has_texture(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_ADAPTIVE_TILES) &&
+			p_render_buffers->get_texture_format(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_SURFACE).height > uint32_t(probe_count.y);
+	const uint32_t adaptive_variant = (show_trace_source ? 2u : 0u) + (adaptive ? 1u : 0u);
+	const RID pipeline = gi->hddagi_shader.screen_probe_debug_pipeline[adaptive_variant];
+	const RID debug_shader = gi->hddagi_shader.screen_probe_debug_shader_version[adaptive_variant];
+	const RID render_target = p_render_buffers->get_render_target();
+	TextureStorage *texture_storage = TextureStorage::get_singleton();
+	const RID framebuffer = texture_storage->render_target_get_rd_framebuffer(render_target);
+	if (!valid || !pipeline.is_valid() || !debug_shader.is_valid()) {
+		for (uint32_t v = 0; v < view_count; v++) {
+			if (debug_output.is_valid()) {
+				rd->texture_clear(p_render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT, v, 0), Color(0, 0, 0, 1), 0, 1, 0, 1);
+			}
+		}
+		if (debug_output.is_valid()) {
+			CopyEffects::get_singleton()->copy_to_fb_rect(debug_output, framebuffer, Rect2i(Point2i(), texture_storage->render_target_get_size(render_target)), false, false, false, false, RID(), view_count > 1);
+		}
+		return;
+	}
+
+	const RID sampler = MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_NEAREST, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED);
+	const uint32_t history_slot = screen_probe_history_slot;
+	const int quality = CLAMP(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/quality"), 0, 2);
+	const uint32_t diffuse_shift = quality == 0 ? 2u : (quality == 1 ? 1u : 0u);
+	for (uint32_t v = 0; v < view_count; v++) {
+		const uint32_t history_layer = v * 2u + history_slot;
+		const RID surface = p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_SURFACE, history_layer, 0);
+		const RID radiance = p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_RADIANCE, history_layer, 0);
+		const RID ambient = p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT, v, 0);
+		const RID coverage = p_render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE, v, 0);
+		const RID trace_source_counts = p_render_buffers->get_texture_slice(trace_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS, v, 0);
+		const RID depth = p_render_buffers->get_depth_texture(v);
+		const RID tiles = adaptive ? p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_ADAPTIVE_TILES, history_layer, 0) : RID();
+		if (!surface.is_valid() || !radiance.is_valid() || !ambient.is_valid() || (!show_trace_source && !coverage.is_valid()) || (show_trace_source && !trace_source_counts.is_valid()) || !depth.is_valid() || (adaptive && !tiles.is_valid())) {
+			rd->texture_clear(p_render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT, v, 0), Color(0, 0, 0, 1), 0, 1, 0, 1);
+			continue;
+		}
+		LocalVector<RD::Uniform> uniforms = {
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, ambient),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, coverage),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, surface),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, depth),
+			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, p_render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_DEBUG_OUTPUT, v, 0)),
+			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 6, sampler),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, radiance),
+		};
+		if (adaptive) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, tiles));
+		}
+		if (show_trace_source) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, trace_source_counts));
+		}
+		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(debug_shader, 0, uniforms);
+		HDDAGIShader::ScreenProbeDebugPushConstant push_constant = {};
+		push_constant.screen_size[0] = screen_size.x;
+		push_constant.screen_size[1] = screen_size.y;
+		push_constant.probe_count[0] = probe_count.x;
+		push_constant.probe_count[1] = probe_count.y;
+		push_constant.probe_size = probe_size;
+		push_constant.diffuse_shift = diffuse_shift;
+		push_constant.mode = p_show_coverage ? 1u : 0u;
+		push_constant.pad = history_layer;
+		RD::ComputeListID compute_list = rd->compute_list_begin();
+		rd->compute_list_bind_compute_pipeline(compute_list, pipeline);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(push_constant));
+		rd->compute_list_dispatch_threads(compute_list, screen_size.x, screen_size.y, 1);
+		rd->compute_list_end();
+	}
+	CopyEffects::get_singleton()->copy_to_fb_rect(debug_output, framebuffer, Rect2i(Point2i(), texture_storage->render_target_get_size(render_target)), false, false, false, false, RID(), view_count > 1);
 }

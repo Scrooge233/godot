@@ -50,6 +50,7 @@ const uint SCREEN_PROBE_FLAG_UNIFORM_PLACEMENT_JITTER = 1u << 9u;
 const uint SCREEN_PROBE_FLAG_INTERLEAVED_SPECULAR = 1u << 10u;
 const uint SCREEN_PROBE_FLAG_SPECULAR_CHECKERBOARD = 1u << 11u;
 const uint SCREEN_PROBE_FLAG_EMITTER_HISTORY_VALID = 1u << 12u;
+const uint SCREEN_PROBE_FLAG_CDF_DEBUG = 1u << 13u;
 const int SCREEN_PROBE_EMITTER_TILE_SIZE = 16;
 const uint SCREEN_PROBE_DIRECTIONAL_ADAPTIVE_CANDIDATE_COUNT = 8u;
 const uint SCREEN_PROBE_DIRECTIONAL_ADAPTIVE_MAX_PER_TILE = 8u;
@@ -246,6 +247,10 @@ layout(rgba32f, set = 0, binding = 22) uniform restrict writeonly image2D direct
 layout(rgba16f, set = 0, binding = 1) uniform restrict image2D raw_radiance_output;
 #endif
 
+#ifdef MODE_TRACE_SOURCE
+layout(r32ui, set = 0, binding = 32) uniform coherent uimage2D trace_source_counts_output;
+#endif
+
 #if defined(MODE_DIRECTIONAL_ACCUMULATE) || defined(MODE_DIRECTIONAL_GUIDE)
 layout(set = 0, binding = 12) uniform texture2D directional_previous_radiance_input;
 layout(rgba32ui, set = 0, binding = 21) uniform restrict readonly uimage2D directional_reprojection;
@@ -311,6 +316,9 @@ layout(rg32ui, set = 0, binding = 13) uniform restrict readonly uimage2D directi
 layout(set = 0, binding = 14) uniform texture2D directional_resolve_lighting_response_input;
 layout(rg16f, set = 0, binding = 15) uniform restrict readonly image2D receiver_luminance;
 layout(rgba32ui, set = 0, binding = 16) uniform restrict readonly uimage2D receiver_geometry;
+#ifdef MODE_DEBUG_OUTPUT
+layout(r8, set = 0, binding = 17) uniform restrict writeonly image2D debug_coverage_output;
+#endif
 #ifdef MODE_SVGF_PREPARE
 layout(rgba8, set = 0, binding = 6) uniform restrict writeonly image2D svgf_normal_roughness_output;
 layout(r32f, set = 0, binding = 11) uniform restrict writeonly image2D svgf_view_z_output;
@@ -1064,14 +1072,21 @@ void directional_reproject_main() {
 #endif
 
 #ifdef MODE_DIRECTIONAL_RAYS
-vec4 directional_trace_world_direction(ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_world) {
+vec4 directional_trace_world_direction(ivec2 probe_position, ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_world) {
 	vec3 ray_direction_view = normalize(transpose(mat3(scene_data.cam_transform)) * ray_direction_world);
 	vec3 incident_radiance;
 	float unused_hit_distance;
 	float unused_cell_size;
-	if (!trace_hddagi_radiance(origin_position, origin_depth, origin_normal, ray_direction_view, incident_radiance, unused_hit_distance, unused_cell_size)) {
+	uint trace_source = 2u;
+	if (!trace_hddagi_radiance(origin_position, origin_depth, origin_normal, ray_direction_view, incident_radiance, unused_hit_distance, unused_cell_size, trace_source)) {
 		incident_radiance = sample_environment(ray_direction_view);
+		if (trace_source != 0u) {
+			trace_source = 2u;
+		}
 	}
+#ifdef MODE_TRACE_SOURCE
+	imageAtomicAdd(trace_source_counts_output, probe_position, 1u << (trace_source * 10u));
+#endif
 	return vec4(directional_clamp_radiance(incident_radiance * hddagi.energy), 0.0);
 }
 
@@ -1081,10 +1096,10 @@ vec3 directional_sample_direction(ivec2 bucket, vec2 rotation, uint index, uint 
 	return directional_square_to_sphere((vec2(bucket) + fract(rotation + offset)) / float(SCREEN_PROBE_DIRECTIONAL_TILE_SIZE));
 }
 
-vec4 directional_trace_samples(ivec2 bucket, vec2 rotation, uint sample_count, ivec2 origin_position, float origin_depth, vec3 origin_normal) {
+vec4 directional_trace_samples(ivec2 probe_position, ivec2 bucket, vec2 rotation, uint sample_count, ivec2 origin_position, float origin_depth, vec3 origin_normal) {
 	vec3 radiance = vec3(0.0);
 	for (uint i = 0u; i < sample_count; i++) {
-		radiance += directional_trace_world_direction(origin_position, origin_depth, origin_normal, directional_sample_direction(bucket, rotation, i, sample_count)).rgb;
+		radiance += directional_trace_world_direction(probe_position, origin_position, origin_depth, origin_normal, directional_sample_direction(bucket, rotation, i, sample_count)).rgb;
 	}
 	return vec4(radiance / float(sample_count), 0.0);
 }
@@ -1162,7 +1177,7 @@ void directional_trace_main() {
 #endif
 	}
 #ifdef MODE_MULTISAMPLE
-	vec4 radiance = directional_trace_samples(bin, directional_bucket_jitter(sample_key, bin), params.candidate_count, origin_position, origin_depth, origin_normal);
+	vec4 radiance = directional_trace_samples(probe, bin, directional_bucket_jitter(sample_key, bin), params.candidate_count, origin_position, origin_depth, origin_normal);
 #else
 #ifdef MODE_GUIDED
 	// Jobs store bin, rank and count. A zero count selects uniform sampling.
@@ -1184,7 +1199,7 @@ void directional_trace_main() {
 #else
 	vec3 direction = directional_jittered_bucket_to_world(sample_key, bin);
 #endif
-	vec4 radiance = directional_trace_world_direction(origin_position, origin_depth, origin_normal, direction);
+	vec4 radiance = directional_trace_world_direction(probe, origin_position, origin_depth, origin_normal, direction);
 #endif
 	imageStore(raw_radiance_output, probe * SCREEN_PROBE_DIRECTIONAL_TILE_SIZE + output_bin, radiance);
 }
@@ -1488,14 +1503,15 @@ void directional_guide_main() {
 		job = vec4(bin, lane - start, directional_importance_end[bin] - start, 0.0);
 	}
 	imageStore(raw_radiance_output, atlas_position, job);
-	imageStore(directional_ranges, atlas_position, vec4(first, end, directional_importance_guide[lane].x, 0.0));
+	float cdf_debug = (params.flags & SCREEN_PROBE_FLAG_CDF_DEBUG) != 0u ? 1.0 : 0.0;
+	imageStore(directional_ranges, atlas_position, vec4(first, end, directional_importance_guide[lane].x, cdf_debug));
 }
 #else
 vec4 directional_trace_importance(ivec2 probe_position, ivec2 sample_key, ivec2 direction_texel,
 		ivec2 origin_position, float origin_depth, vec3 origin_normal, vec4 previous_sample) {
 	uint ray_count = directional_build_guide(probe_position, sample_key, direction_texel, origin_position, origin_depth, origin_normal, previous_sample);
 	if (directional_importance_scale == 0.0) {
-		return directional_trace_samples(direction_texel, directional_bucket_jitter(sample_key, direction_texel), params.candidate_count, origin_position, origin_depth, origin_normal);
+		return directional_trace_samples(probe_position, direction_texel, directional_bucket_jitter(sample_key, direction_texel), params.candidate_count, origin_position, origin_depth, origin_normal);
 	}
 	uint lane = gl_LocalInvocationIndex;
 	uint first = (lane > 0u ? directional_importance_end[lane - 1u] : 0u) + lane;
@@ -1517,14 +1533,15 @@ vec4 directional_trace_importance(ivec2 probe_position, ivec2 sample_key, ivec2 
 			ivec2 bucket = ivec2(bin & 7u, bin >> 3u);
 			uint rank = batch + lane - (begin_sample + bin);
 			vec3 direction = directional_sample_direction(bucket, directional_bucket_jitter(sample_key, bucket), rank, count + 1u);
-			directional_importance_samples[lane] = directional_trace_world_direction(origin_position, origin_depth, origin_normal, direction).rgb;
+			directional_importance_samples[lane] = directional_trace_world_direction(probe_position, origin_position, origin_depth, origin_normal, direction).rgb;
 		}
 		barrier();
 		for (uint i = max(first, batch); i < batch_end; i++) {
 			radiance += directional_importance_samples[i - batch];
 		}
 	}
-	return vec4(radiance / float(end - first), 0.0);
+	float cdf_debug = (params.flags & SCREEN_PROBE_FLAG_CDF_DEBUG) != 0u ? 1.0 : 0.0;
+	return vec4(radiance / float(end - first), cdf_debug);
 }
 #endif
 #endif
@@ -1568,7 +1585,7 @@ void directional_accumulate_main() {
 	barrier();
 	vec4 directional_sample = directional_trace_importance(probe_position, sample_key, direction_texel, origin_position, origin_depth, origin_normal, previous_sample);
 #elif defined(MODE_GUIDED)
-	vec3 range = imageLoad(directional_ranges, atlas_position).xyz;
+	vec4 range = imageLoad(directional_ranges, atlas_position);
 	directional_ray_samples[gl_LocalInvocationIndex] = imageLoad(raw_radiance_output, atlas_position).rgb;
 	barrier();
 	vec4 directional_sample = vec4(0.0);
@@ -1579,6 +1596,8 @@ void directional_accumulate_main() {
 		// Systematic rounding visits a bin with probability min(1, N*p).
 		directional_sample.rgb /= (range.y - range.x) * range.z;
 	}
+	// Alpha carries this frame's CDF debug state; history blends RGB only.
+	directional_sample.a = range.w;
 #else
 	vec4 directional_sample = vec4(0.0);
 	if ((params.flags & SCREEN_PROBE_FLAG_INTERLEAVED_DIRECTIONS) != 0u) {
@@ -2035,6 +2054,9 @@ void screen_probe_resolve_main() {
 		vec4 fallback_signal = vec4(0.0);
 		fallback_signal.rgb = directional_base_ambient(screen_position, params.screen_size);
 		imageStore(resolved_radiance_output, resolve_position, fallback_signal);
+#ifdef MODE_DEBUG_OUTPUT
+		imageStore(debug_coverage_output, resolve_position, vec4(0.0));
+#endif
 #ifdef MODE_SVGF_PREPARE
 		store_svgf_prepare_outputs(resolve_position, false, false, 0.0, vec3(0.0, 0.0, 1.0), 0.0);
 #endif
@@ -2047,6 +2069,9 @@ void screen_probe_resolve_main() {
 		vec4 fallback_signal = vec4(0.0);
 		fallback_signal.rgb = directional_base_ambient(screen_position, params.screen_size);
 		imageStore(resolved_radiance_output, resolve_position, fallback_signal);
+#ifdef MODE_DEBUG_OUTPUT
+		imageStore(debug_coverage_output, resolve_position, vec4(0.0));
+#endif
 #ifdef MODE_SVGF_PREPARE
 		store_svgf_prepare_outputs(resolve_position, false, false, 0.0, pixel_normal, 0.0);
 #endif
@@ -2057,6 +2082,9 @@ void screen_probe_resolve_main() {
 	if (!directional_finite(pixel_world_normal)) {
 		vec4 fallback_signal = vec4(directional_base_ambient(screen_position, params.screen_size), 0.0);
 		imageStore(resolved_radiance_output, resolve_position, fallback_signal);
+#ifdef MODE_DEBUG_OUTPUT
+		imageStore(debug_coverage_output, resolve_position, vec4(0.0));
+#endif
 #ifdef MODE_SVGF_PREPARE
 		store_svgf_prepare_outputs(resolve_position, false, false, pixel_linear_depth, pixel_normal, 0.0);
 #endif
@@ -2128,6 +2156,9 @@ void screen_probe_resolve_main() {
 	}
 
 	vec3 base_ambient = directional_base_ambient(screen_position, params.screen_size);
+#ifdef MODE_DEBUG_OUTPUT
+	imageStore(debug_coverage_output, resolve_position, vec4(clamp(coverage, 0.0, 1.0)));
+#endif
 	resolved.rgb = mix(base_ambient, resolved.rgb, clamp(coverage, 0.0, 1.0));
 #ifdef MODE_SVGF_PREPARE
 	// Diffuse alpha carries world GI luminance until the first spatial filter pass.
