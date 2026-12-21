@@ -494,13 +494,14 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			Math::abs(hddagi->energy - hddagi->screen_probe_previous_energy) <= 0.25f * MAX(hddagi->energy, hddagi->screen_probe_previous_energy);
 	const bool emitter_history_valid = specular_history_valid && hddagi->screen_probe_emitters_written && specular_emitters.is_valid();
 	const bool specular_checkerboard = quality == HDDAGI_QUALITY_HIGH;
-	const bool specular_screen_radiance_valid = hiz_available && p_previous_screen_color_valid && camera_history_valid && p_previous_screen_color_slices && p_previous_screen_depth_slices;
+	const bool screen_radiance_valid = hiz_available && p_previous_screen_color_valid && camera_history_valid && p_previous_screen_color_slices && p_previous_screen_depth_slices;
 	const uint32_t current_history_slot = history_valid ? (hddagi->screen_probe_history_slot ^ 1u) : 0u;
 	const uint32_t previous_history_slot = current_history_slot ^ 1u;
 	const uint32_t history_sequence = history_valid ? ((hddagi->screen_probe_history_sequence + 1u) & SCREEN_PROBE_HISTORY_SEQUENCE_MASK) : 0u;
 
 	RENDER_TIMESTAMP("HDDAGI Directional Screen Probe Begin");
 	ScreenProbeSceneData scene_data = {};
+	scene_data.screen_radiance_exposure[0] = p_exposure_normalization / MAX(hddagi->screen_probe_previous_exposure_normalization, 0.001f);
 	if (short_range_ao) {
 		scene_data.short_range_ao[0] = CLAMP(GLOBAL_GET_CACHED(float, "rendering/global_illumination/hddagi/screen_probe_short_range_ao_radius"), 0.01f, 1.0f);
 		scene_data.short_range_ao[1] = ao_intensity;
@@ -551,6 +552,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	push_constant.candidate_count = candidate_count;
 	push_constant.frame_index = history_sequence;
 	push_constant.flags = (detail_trace ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE) : 0u) |
+			(screen_radiance_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_SCREEN_RADIANCE_VALID) : 0u) |
 			(history_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_HISTORY_VALID) : 0u) |
 			(uniform_placement_jitter ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_UNIFORM_PLACEMENT_JITTER) : 0u) |
 			(screen_probe_debug ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_CDF_DEBUG) : 0u) |
@@ -651,6 +653,8 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		const RID receiver_flags = p_receiver_flags_slices[v];
 		const bool motion_valid = view_velocity[v].is_valid();
 		const RID velocity = motion_valid ? view_velocity[v] : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+		const RID previous_color = screen_radiance_valid ? p_previous_screen_color_slices[v] : detail_hiz_fallback;
+		const RID previous_depth = screen_radiance_valid ? p_previous_screen_depth_slices[v] : detail_hiz_fallback;
 		view_flags[v] = push_constant.flags | (motion_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_MOTION_VALID) : 0u);
 		const uint32_t surface_layer = v * 2u + current_history_slot;
 		const uint32_t previous_surface_layer = v * 2u + previous_history_slot;
@@ -757,6 +761,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, detail_trace ? p_hiz_slices[v] : detail_hiz_fallback));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 11, normal_roughness));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, velocity));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, previous_color));
+		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth));
 
 		LocalVector<RD::Uniform> &history_uniforms = combined_trace ? directional_trace_uniforms : accumulate_uniforms;
 		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, previous_directional_radiance));
@@ -808,9 +815,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		};
 
 		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, base_ambient));
-		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, hddagi->voxel_data));
-		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 19, hddagi->voxel_page_table));
-		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 20, hddagi_ubo));
+		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 10, velocity));
+		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 18, previous_color));
+		resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 19, previous_depth));
 		if (adaptive) {
 			resolve_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 13, adaptive_tiles));
 		}
@@ -862,9 +869,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 					(specular_checkerboard ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_CHECKERBOARD) : 0u) |
 					(hiz_available ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DETAIL_TRACE) : 0u) |
 					(motion_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_DIRECTIONAL_MOTION_VALID) : 0u) |
-					(specular_screen_radiance_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_SCREEN_RADIANCE_VALID) : 0u);
-			const RID previous_color = specular_screen_radiance_valid ? p_previous_screen_color_slices[v] : detail_hiz_fallback;
-			const RID previous_depth = specular_screen_radiance_valid ? p_previous_screen_depth_slices[v] : detail_hiz_fallback;
+					(screen_radiance_valid ? uint32_t(HDDAGIShader::ScreenProbePushConstant::FLAG_SPECULAR_SCREEN_RADIANCE_VALID) : 0u);
 			LocalVector<RD::Uniform> specular_uniforms = {
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi->voxel_bits_tex),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, hddagi->voxel_region_tex),

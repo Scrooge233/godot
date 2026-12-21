@@ -213,7 +213,7 @@ void GI::HDDAGI::debug_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers,
 		const RID radiance = p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_RADIANCE, history_layer, 0);
 		const RID ambient = p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_DIRECTIONAL_AMBIENT, v, 0);
 		const RID coverage = p_render_buffers->get_texture_slice(debug_scope, RB_TEX_HDDAGI_SCREEN_PROBE_COVERAGE, v, 0);
-		const RID trace_source_counts = p_render_buffers->get_texture_slice(trace_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS, v, 0);
+		const RID trace_source_counts = show_trace_source ? p_render_buffers->get_texture_slice(trace_scope, RB_TEX_HDDAGI_SCREEN_PROBE_TRACE_SOURCE_COUNTS, v, 0) : RID();
 		const RID depth = p_render_buffers->get_depth_texture(v);
 		const RID tiles = adaptive ? p_render_buffers->get_texture_slice(RB_SCOPE_HDDAGI_SCREEN_PROBES, RB_TEX_HDDAGI_SCREEN_PROBE_ADAPTIVE_TILES, history_layer, 0) : RID();
 		if (!surface.is_valid() || !radiance.is_valid() || !ambient.is_valid() || (!show_trace_source && !coverage.is_valid()) || (show_trace_source && !trace_source_counts.is_valid()) || !depth.is_valid() || (adaptive && !tiles.is_valid())) {

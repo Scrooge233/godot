@@ -18,9 +18,6 @@
 #if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 #define HDDAGI_DATA_BINDING 4
 #define HDDAGI_PAGE_BINDING 6
-#elif defined(MODE_RESOLVE)
-#define HDDAGI_DATA_BINDING 18
-#define HDDAGI_PAGE_BINDING 19
 #endif
 #ifdef HDDAGI_DATA_BINDING
 #include "hddagi_voxel_pages_inc.glsl"
@@ -128,6 +125,7 @@ struct ScreenProbeSceneData {
 	mat4 previous_cam_transform;
 	vec4 receiver_camera_offset; // Camera relative to the receiver history origin; w resets the history.
 	vec4 short_range_ao; // Radius, intensity and temporal sampling flag.
+	vec4 screen_radiance_exposure; // Current-to-previous exposure ratio in x.
 };
 
 #if defined(MODE_SURFACE) || defined(MODE_RESOLVE) || defined(MODE_ADAPTIVE_PLACEMENT) || defined(MODE_APPLY) || defined(MODE_SPECULAR_TRACE) || defined(MODE_SPECULAR_UPSCALE)
@@ -164,12 +162,8 @@ layout(rgba32ui, set = 0, binding = 3) uniform restrict writeonly uimage2D scree
 
 #endif
 
-#if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE) || defined(MODE_RESOLVE)
-#ifdef MODE_RESOLVE
-layout(set = 0, binding = 20, std140)
-#else
+#if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
 layout(set = 0, binding = 7, std140)
-#endif
 		uniform HDDAGIData {
 	ivec3 grid_size;
 	int max_cascades;
@@ -207,11 +201,19 @@ layout(rg32ui, set = 0, binding = 2) uniform restrict readonly uimage3D hddagi_v
 layout(r8ui, set = 0, binding = 3) uniform restrict readonly uimage3D hddagi_voxel_region_cascades;
 layout(set = 0, binding = 10) uniform texture2D detail_hiz_buffer;
 layout(set = 0, binding = 11) uniform texture2D detail_normal_roughness_buffer;
+layout(set = 0, binding = 13) uniform texture2D screen_velocity_buffer;
+layout(set = 0, binding = 16) uniform texture2D screen_radiance_buffer;
+layout(set = 0, binding = 17) uniform texture2D screen_previous_depth_buffer;
+#endif
+
+#ifdef MODE_RESOLVE
+layout(set = 0, binding = 10) uniform texture2D screen_velocity_buffer;
+layout(set = 0, binding = 18) uniform texture2D screen_radiance_buffer;
+layout(set = 0, binding = 19) uniform texture2D screen_previous_depth_buffer;
 #endif
 
 #ifdef MODE_SPECULAR_TRACE
 layout(set = 0, binding = 12) uniform texture2D specular_depth_buffer;
-layout(set = 0, binding = 13) uniform texture2D specular_velocity_buffer;
 #ifdef MODE_SPECULAR_RETRACE
 layout(r32ui, set = 0, binding = 1) uniform restrict uimage2D reflection_output;
 layout(rg8, set = 0, binding = 14) uniform restrict image2D reflection_blend;
@@ -221,8 +223,6 @@ layout(rgba16f, set = 0, binding = 1) uniform restrict writeonly image2D raw_rad
 layout(rgba8, set = 0, binding = 14) uniform restrict writeonly image2D specular_normal_roughness_output;
 layout(r32f, set = 0, binding = 15) uniform restrict writeonly image2D specular_view_z_output;
 #endif
-layout(set = 0, binding = 16) uniform texture2D specular_screen_radiance_buffer;
-layout(set = 0, binding = 17) uniform texture2D specular_previous_depth_buffer;
 #ifdef MODE_SPECULAR_EMITTERS
 layout(r32ui, set = 0, binding = 18) uniform restrict readonly uimage2D specular_previous_emitters;
 layout(r32ui, set = 0, binding = 19) uniform restrict uimage2D specular_current_emitters;
@@ -1074,20 +1074,34 @@ void directional_reproject_main() {
 #ifdef MODE_DIRECTIONAL_RAYS
 vec4 directional_trace_world_direction(ivec2 probe_position, ivec2 origin_position, float origin_depth, vec3 origin_normal, vec3 ray_direction_world) {
 	vec3 ray_direction_view = normalize(transpose(mat3(scene_data.cam_transform)) * ray_direction_world);
-	vec3 incident_radiance;
-	float unused_hit_distance;
-	float unused_cell_size;
+	vec2 origin_uv = (vec2(origin_position) + 0.5) / vec2(params.screen_size);
+	vec3 origin_view = compute_view_position(vec3(origin_uv, origin_depth));
+	vec3 endpoint;
+	vec3 endpoint_normal;
+	bool screen_hit = trace_screen_detail(origin_view, ray_direction_view, SCREEN_PROBE_DETAIL_TRACE_MAX_DISTANCE, endpoint, endpoint_normal);
+	vec3 incident_radiance = vec3(0.0);
+	float screen_weight = screen_hit ? sample_screen_radiance(endpoint, false, 0.0, incident_radiance) : 0.0;
 	uint trace_source = 2u;
-	if (!trace_hddagi_radiance(origin_position, origin_depth, origin_normal, ray_direction_view, incident_radiance, unused_hit_distance, unused_cell_size, trace_source)) {
-		incident_radiance = sample_environment(ray_direction_view);
-		if (trace_source != 0u) {
+	if (screen_weight <= 0.0) {
+		vec3 world_radiance;
+		float unused_hit_distance;
+		float unused_cell_size;
+		if (!trace_hddagi_radiance(origin_position, origin_depth, origin_normal, ray_direction_view, world_radiance, unused_hit_distance, unused_cell_size, trace_source)) {
+			world_radiance = sample_environment(ray_direction_view);
 			trace_source = 2u;
 		}
+		incident_radiance = world_radiance * hddagi.energy;
+	} else {
+		trace_source = 0u;
 	}
 #ifdef MODE_TRACE_SOURCE
+	// Green records a Hi-Z hit whose reprojected history color was accepted.
+	if (screen_hit && screen_weight > 0.0) {
+		trace_source = 0u;
+	}
 	imageAtomicAdd(trace_source_counts_output, probe_position, 1u << (trace_source * 10u));
 #endif
-	return vec4(directional_clamp_radiance(incident_radiance * hddagi.energy), 0.0);
+	return vec4(directional_clamp_radiance(incident_radiance), 0.0);
 }
 
 #ifdef MODE_MULTISAMPLE
@@ -1903,8 +1917,9 @@ vec3 directional_resolve_detail(ivec2 pixel, vec3 position, vec3 normal, vec3 ir
 				continue;
 			}
 			vec3 incoming;
-			if (query_endpoint_radiance(mat3(scene_data.cam_transform) * surface, mat3(scene_data.cam_transform) * faceforward(hit_normal, dir, hit_normal), incoming)) {
-				value = min(incoming * hddagi.energy, vec3(SCREEN_PROBE_DIRECTIONAL_RADIANCE_MAX));
+			float screen_weight = sample_screen_radiance(surface, false, 0.0, incoming);
+			if (screen_weight > 0.0) {
+				value = mix(irradiance, min(incoming, vec3(SCREEN_PROBE_DIRECTIONAL_RADIANCE_MAX)), screen_weight);
 				break;
 			}
 		}

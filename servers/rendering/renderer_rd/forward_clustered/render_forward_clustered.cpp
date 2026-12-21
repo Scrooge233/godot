@@ -1727,13 +1727,14 @@ void RenderForwardClustered::_pre_opaque_render(RenderDataRD *p_render_data, boo
 	uint32_t depth_pyramid_mip_count = 0;
 	bool depth_pyramid_is_built = false;
 	const bool screen_probe_detail_trace_requested = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_detail_trace");
+	const bool screen_radiance_requested = specular_requested || (p_use_hddagi_screen_probes && screen_probe_detail_trace_requested);
 	RID previous_screen_color_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	RID previous_screen_depth_views[RendererSceneRender::MAX_RENDER_VIEWS] = {};
 	bool previous_screen_color_valid = false;
-	if (rb_data.is_valid() && ss_effects != nullptr && (p_use_ssil || p_use_ssr || specular_requested)) {
-		const bool history_preserved = ss_effects->allocate_last_frame_buffer(rb, p_use_ssil, p_use_ssr, specular_requested);
+	if (rb_data.is_valid() && ss_effects != nullptr && (p_use_ssil || p_use_ssr || screen_radiance_requested)) {
+		const bool history_preserved = ss_effects->allocate_last_frame_buffer(rb, p_use_ssil, p_use_ssr, screen_radiance_requested);
 		rb_data->ss_effects_data.last_frame_valid = rb_data->ss_effects_data.last_frame_valid && history_preserved;
-		previous_screen_color_valid = specular_requested && rb_data->ss_effects_data.last_frame_valid &&
+		previous_screen_color_valid = screen_radiance_requested && rb_data->ss_effects_data.last_frame_valid &&
 				rb->has_texture(RB_SCOPE_SSLF, RB_LAST_FRAME) && rb->has_texture(RB_SCOPE_SSLF, RB_LAST_FRAME_DEPTH);
 		for (uint32_t v = 0; v < rb->get_view_count() && previous_screen_color_valid; v++) {
 			previous_screen_color_views[v] = rb->get_texture_slice(RB_SCOPE_SSLF, RB_LAST_FRAME, v, 0);
@@ -2673,8 +2674,9 @@ void RenderForwardClustered::_render_scene(RenderDataRD *p_render_data, const Co
 	}
 
 	RD::get_singleton()->draw_command_begin_label("Copy Framebuffer for Screen-Space Lighting");
-	if (rb_data.is_valid() && (using_ssil || using_ssr || using_hddagi_specular)) {
-		RENDER_TIMESTAMP(using_hddagi_specular ? "Copy Final Framebuffer for Screen-Space Lighting" : "Copy Final Framebuffer (SSIL/SSR)");
+	const bool using_hddagi_screen_radiance = using_hddagi_specular || (using_hddagi_screen_probes && GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_detail_trace"));
+	if (rb_data.is_valid() && (using_ssil || using_ssr || using_hddagi_screen_radiance)) {
+		RENDER_TIMESTAMP(using_hddagi_screen_radiance ? "Copy Final Framebuffer for Screen-Space Lighting" : "Copy Final Framebuffer (SSIL/SSR)");
 		ss_effects->copy_internal_texture_to_last_frame(rb, *copy_effects);
 		rb_data->ss_effects_data.last_frame_valid = true;
 	} else if (rb_data.is_valid() && rb_data->ss_effects_data.last_frame_valid) {

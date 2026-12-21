@@ -1076,6 +1076,7 @@ public:
 		float previous_cam_transform[16];
 		float receiver_camera_offset[4];
 		float short_range_ao[4];
+		float screen_radiance_exposure[4];
 	};
 
 	struct PushConstant {

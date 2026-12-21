@@ -139,12 +139,19 @@ bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distan
 	uint detail_trace_quality = (params.flags & SCREEN_PROBE_DETAIL_TRACE_QUALITY_MASK) >> SCREEN_PROBE_DETAIL_TRACE_QUALITY_SHIFT;
 #ifdef MODE_SPECULAR_TRACE
 	int mip_level = min(2, max_mip);
+	int initial_mip_level = mip_level;
 	int iterations_remaining = detail_trace_quality == 1u ? 32 : (detail_trace_quality == 2u ? 16 : 50);
 	float receiver_exclusion = specular_receiver_exclusion(origin_view.z);
 	const float candidate_normal_threshold = -0.01;
 #else
-	int mip_level = min(1, max_mip);
 	int iterations_remaining = detail_trace_quality == 1u ? 16 : (detail_trace_quality == 2u ? 8 : 24);
+	float world_pixel_size = 2.0 * abs(scene_data.inv_projection[params.view_index][1][1]) / float(params.screen_size.y);
+	if (scene_data.projection[params.view_index][3][3] == 0.0) {
+		world_pixel_size *= max(-origin_view.z, 1e-3);
+	}
+	float world_step = max_distance / float(iterations_remaining);
+	int initial_mip_level = clamp(int(ceil(log2(max(world_step / max(world_pixel_size, 1e-6), 1.0)))), 0, max_mip);
+	int mip_level = initial_mip_level;
 	float receiver_exclusion = max(0.002, abs(origin_view.z) * 1.5 / detail_size.y);
 #endif
 
@@ -201,7 +208,7 @@ bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distan
 						candidate_valid = detail_trace_geometric_normal(candidate_pixel, candidate_view, shading_normal_view, shading_normal_valid, candidate_normal_view) && dot(ray_direction_view, candidate_normal_view) < candidate_normal_threshold;
 #else
 						candidate_normal_view = shading_normal_view;
-						candidate_valid = shading_normal_valid && abs(dot(ray_direction_view, candidate_normal_view)) > 0.05 &&
+						candidate_valid = shading_normal_valid && dot(ray_direction_view, candidate_normal_view) < -0.05 &&
 								abs(dot(candidate_view - origin_view, candidate_normal_view)) > receiver_exclusion;
 #endif
 					}
@@ -220,7 +227,7 @@ bool trace_screen_detail(vec3 origin_view, vec3 ray_direction_view, float distan
 			}
 
 			trace_t = max(cell_exit_t, candidate_t + 1e-6);
-			mip_level = min(2, max_mip);
+			mip_level = initial_mip_level;
 			iterations_remaining--;
 			continue;
 		}
@@ -350,48 +357,105 @@ bool trace_ray_hdda(vec3 ray_origin, vec3 ray_direction, int first_cascade, bool
 
 #endif
 
-#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_RESOLVE)
-ivec3 light_texture_position(ivec3 light_cell, int cascade) {
-	ivec3 read_cell = (light_cell + hddagi.cascades[cascade].region_world_offset * HDDAGI_REGION_SIZE) & (hddagi.grid_size - 1);
-	return read_cell + ivec3(0, hddagi.grid_size.y * cascade, 0);
+#if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_RESOLVE) || defined(MODE_SPECULAR_TRACE)
+#ifdef MODE_RESOLVE
+#define SCREEN_HISTORY_SAMPLER surface_sampler
+#define SCREEN_HISTORY_NORMAL_ROUGHNESS normal_roughness_buffer
+#else
+#define SCREEN_HISTORY_SAMPLER linear_sampler
+#define SCREEN_HISTORY_NORMAL_ROUGHNESS detail_normal_roughness_buffer
+#endif
+
+bool screen_history_clip_to_uv(vec4 clip_position, out vec2 r_uv) {
+	if (!(clip_position.w > 1e-6) || any(isnan(clip_position)) || any(isinf(clip_position))) {
+		r_uv = vec2(0.0);
+		return false;
+	}
+	r_uv = clip_position.xy / clip_position.w * 0.5 + 0.5;
+	return !any(isnan(r_uv)) && !any(isinf(r_uv));
 }
 
-bool query_endpoint_radiance(vec3 camera_relative_endpoint, vec3 endpoint_normal_world, out vec3 radiance) {
-	camera_relative_endpoint.y *= hddagi.y_mult;
-	vec3 normal = normalize(endpoint_normal_world * vec3(1.0, hddagi.y_mult, 1.0));
-	uvec3 inward = uvec3(0u, 2u, 4u) + uvec3(lessThan(normal, vec3(0.0)));
-	for (int cascade = 0; cascade < hddagi.max_cascades; cascade++) {
-		vec3 cell = (camera_relative_endpoint - hddagi.cascades[cascade].position) * hddagi.cascades[cascade].to_cell;
-		if (any(lessThan(cell, vec3(0.0))) || any(greaterThanEqual(cell, vec3(hddagi.grid_size)))) {
-			continue;
-		}
-		vec3 sample_position = cell + normal * 0.75 - 0.5;
-		ivec3 base = ivec3(floor(sample_position));
-		vec3 blend = fract(sample_position);
-		vec4 sum = vec4(0.0);
-		for (int i = 0; i < 8; i++) {
-			ivec3 offset = ivec3(i & 1, (i >> 1) & 1, i >> 2);
-			ivec3 tap = base + offset;
-			if (any(lessThan(tap, ivec3(0))) || any(greaterThanEqual(tap, hddagi.grid_size))) {
-				continue;
-			}
-			ivec3 coord = light_texture_position(tap, cascade);
-			uint metadata = hddagi_read_neighbours(coord);
-			if ((metadata & HDDAGI_LIGHT_CELL_VALID_BIT) == 0u) {
-				continue;
-			}
-			uint empty = hddagi_unpack_disocclusion(metadata);
-			uvec3 faces = ((uvec3(empty) >> (inward ^ 1u)) & (uvec3(~empty) >> inward)) & 1u;
-			float facing = dot(abs(normal), vec3(faces));
-			vec3 weights = mix(1.0 - blend, blend, vec3(offset));
-			float weight = weights.x * weights.y * weights.z * facing;
-			sum += vec4(hddagi_read_light(coord), 1.0) * weight;
-		}
-		radiance = sum.rgb * (hddagi.cascades[cascade].exposure_normalization / max(sum.a, 1e-5));
-		return true;
+float sample_screen_radiance(vec3 current_view, bool reconnected, float border_distance, out vec3 r_radiance) {
+	r_radiance = vec3(0.0);
+	if ((params.flags & SCREEN_PROBE_FLAG_SPECULAR_SCREEN_RADIANCE_VALID) == 0u) {
+		return 0.0;
 	}
-	return false;
+	vec3 endpoint_world = (scene_data.cam_transform * vec4(current_view, 1.0)).xyz;
+	vec3 previous_view = (scene_data.previous_cam_inv_transform * vec4(endpoint_world, 1.0)).xyz;
+	mat4 previous_projection = scene_data.previous_projection[params.view_index];
+	vec4 previous_clip = previous_projection * vec4(previous_view, 1.0);
+	vec2 current_raster_uv;
+	vec2 previous_raster_uv;
+	if (!screen_history_clip_to_uv(scene_data.projection[params.view_index] * vec4(current_view, 1.0), current_raster_uv) ||
+			!screen_history_clip_to_uv(previous_clip, previous_raster_uv)) {
+		return 0.0;
+	}
+	float expected_previous_depth = previous_clip.z / previous_clip.w;
+	if (isnan(expected_previous_depth) || isinf(expected_previous_depth) || expected_previous_depth < 0.0 || expected_previous_depth > 1.0) {
+		return 0.0;
+	}
+
+	ivec2 history_size = params.screen_size;
+	ivec2 endpoint_pixel = clamp(ivec2(floor(current_raster_uv * vec2(history_size))), ivec2(0), history_size - ivec2(1));
+	float endpoint_roughness_dynamic = texelFetch(sampler2D(SCREEN_HISTORY_NORMAL_ROUGHNESS, SCREEN_HISTORY_SAMPLER), endpoint_pixel, 0).a;
+	bool dynamic_endpoint = endpoint_roughness_dynamic > 0.5;
+	vec2 history_uv = previous_raster_uv;
+	float object_motion_pixels = 0.0;
+	if ((params.flags & SCREEN_PROBE_FLAG_DIRECTIONAL_MOTION_VALID) != 0u) {
+		vec2 endpoint_velocity = texelFetch(sampler2D(screen_velocity_buffer, SCREEN_HISTORY_SAMPLER), endpoint_pixel, 0).xy;
+		if (!any(isnan(endpoint_velocity)) && !any(isinf(endpoint_velocity))) {
+			history_uv = current_raster_uv + endpoint_velocity + (scene_data.taa_jitter_uv.zw - scene_data.taa_jitter_uv.xy);
+			object_motion_pixels = length((history_uv - previous_raster_uv) * vec2(history_size));
+		}
+	} else if (dynamic_endpoint) {
+		return 0.0;
+	}
+
+	vec2 half_texel = 0.5 / vec2(history_size);
+	if (any(lessThan(history_uv, half_texel)) || any(greaterThan(history_uv, vec2(1.0) - half_texel))) {
+		return 0.0;
+	}
+	float motion_confidence = mix(1.0, 0.2, smoothstep(1.0, 24.0, object_motion_pixels));
+	if (dynamic_endpoint) {
+		motion_confidence *= 0.9;
+	}
+	if (!(motion_confidence >= 0.75)) {
+		return 0.0;
+	}
+	ivec2 previous_depth_position = clamp(ivec2(floor(history_uv * vec2(history_size))), ivec2(0), history_size - ivec2(1));
+	float actual_previous_depth = texelFetch(sampler2D(screen_previous_depth_buffer, SCREEN_HISTORY_SAMPLER), previous_depth_position, 0).r;
+	float depth_per_meter = abs(previous_projection[2][2] - expected_previous_depth * previous_projection[2][3]) / previous_clip.w;
+	float depth_tolerance = max(2e-7, depth_per_meter * max(0.04, abs(previous_view.z) * 0.01));
+	if (actual_previous_depth <= 0.0 || !(abs(actual_previous_depth - expected_previous_depth) < depth_tolerance)) {
+		return 0.0;
+	}
+
+	vec3 screen_radiance = textureLod(sampler2D(screen_radiance_buffer, SCREEN_HISTORY_SAMPLER), history_uv, 0.0).rgb;
+	if (any(isnan(screen_radiance)) || any(isinf(screen_radiance)) || any(lessThan(screen_radiance, vec3(0.0)))) {
+		return 0.0;
+	}
+	r_radiance = screen_radiance * clamp(scene_data.screen_radiance_exposure.x, 1.0 / 16.0, 16.0);
+	vec2 edge_texels = min(min(history_uv, 1.0 - history_uv), min(current_raster_uv, 1.0 - current_raster_uv)) * vec2(history_size);
+	float edge_weight = smoothstep(0.5, max(2.0, 0.025 * float(min(history_size.x, history_size.y))), min(edge_texels.x, edge_texels.y));
+	if (!reconnected || (edge_weight == 1.0 && border_distance == 0.0)) {
+		return edge_weight;
+	}
+	if (dynamic_endpoint || endpoint_roughness_dynamic < 0.6 * (127.0 / 255.0)) {
+		return border_distance > 0.0 ? 0.0 : edge_weight;
+	}
+	// Extend low-frequency lighting across the edge only while the visible patch agrees.
+	vec2 span = sign(0.5 - history_uv) * clamp(border_distance, 8.0, 24.0) / vec2(history_size);
+	vec3 x_sample = textureLod(sampler2D(screen_radiance_buffer, SCREEN_HISTORY_SAMPLER), history_uv + vec2(span.x, 0.0), 0.0).rgb;
+	vec3 y_sample = textureLod(sampler2D(screen_radiance_buffer, SCREEN_HISTORY_SAMPLER), history_uv + vec2(0.0, span.y), 0.0).rgb;
+	vec3 diagonal_sample = textureLod(sampler2D(screen_radiance_buffer, SCREEN_HISTORY_SAMPLER), history_uv + span * vec2(0.5, 1.5), 0.0).rgb;
+	vec3 lo = min(min(screen_radiance, x_sample), min(y_sample, diagonal_sample));
+	vec3 hi = max(max(screen_radiance, x_sample), max(y_sample, diagonal_sample));
+	vec3 contrast = (hi - lo) / max(hi, vec3(1e-5));
+	float agreement = 1.0 - smoothstep(0.05, 0.2, max(contrast.x, max(contrast.y, contrast.z)));
+	return border_distance > 0.0 ? agreement : mix(edge_weight, 1.0, agreement);
 }
+#undef SCREEN_HISTORY_SAMPLER
+#undef SCREEN_HISTORY_NORMAL_ROUGHNESS
 #endif
 
 #if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
@@ -412,16 +476,6 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	vec3 trace_direction_world = camera_basis * ray_direction_view;
 	vec3 trace_normal_world = camera_basis * origin_normal;
 
-#ifdef MODE_DIRECTIONAL_RAYS
-	vec3 endpoint_view;
-	vec3 endpoint_normal_view;
-	if (trace_screen_detail(origin_view, ray_direction_view, SCREEN_PROBE_DETAIL_TRACE_MAX_DISTANCE, endpoint_view, endpoint_normal_view)) {
-		r_trace_source = 0u;
-		if (query_endpoint_radiance(camera_basis * endpoint_view, camera_basis * faceforward(endpoint_normal_view, ray_direction_view, endpoint_normal_view), r_radiance)) {
-			return true;
-		}
-	}
-#endif
 	vec3 ray_direction = trace_direction_world;
 	vec3 hddagi_normal = trace_normal_world;
 	ray_position.y *= hddagi.y_mult;
@@ -451,19 +505,8 @@ bool trace_hddagi_radiance(ivec2 origin_position, float origin_depth, vec3 origi
 	if (!(dominant_normal > 1e-6)) {
 		return false;
 	}
-#ifdef MODE_SPECULAR_TRACE
 	vec3 ray_bias = hddagi_normal / dominant_normal;
-#endif
-#ifdef MODE_DIRECTIONAL_RAYS
-	vec3 primary_view_ray_direction = scene_data.projection[params.view_index][3][3] == 0.0 ? normalize(origin_view) : vec3(0.0, 0.0, -1.0);
-	vec3 primary_ray_direction = camera_basis * primary_view_ray_direction;
-	primary_ray_direction.y *= hddagi.y_mult;
-	vec3 camera_ray_bias = -primary_ray_direction;
-	camera_ray_bias /= max(abs(camera_ray_bias.x), max(abs(camera_ray_bias.y), abs(camera_ray_bias.z)));
-	start_cell += camera_ray_bias * params.normal_bias;
-#else
 	start_cell += ray_bias * params.normal_bias;
-#endif
 #ifdef MODE_SPECULAR_TRACE
 	vec3 rigid_offset = camera_basis * origin_view - params.specular_rigid_bounds.xyz;
 	if (params.specular_rigid_bounds.w > 0.0 && dot(rigid_offset, rigid_offset) <= params.specular_rigid_bounds.w && dot(origin_normal, ray_direction_view) > 0.0) {

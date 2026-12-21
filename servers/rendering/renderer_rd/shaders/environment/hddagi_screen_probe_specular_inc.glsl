@@ -141,21 +141,12 @@ bool specular_load_surface(ivec2 screen_position, out float r_depth, out vec3 r_
 	return decode_normal(normal_roughness.xyz, r_normal);
 }
 
-bool specular_clip_to_uv(vec4 clip_position, out vec2 r_uv) {
-	if (!(clip_position.w > 1e-6) || any(isnan(clip_position)) || any(isinf(clip_position))) {
-		r_uv = vec2(0.0);
-		return false;
-	}
-	r_uv = clip_position.xy / clip_position.w * 0.5 + 0.5;
-	return !any(isnan(r_uv)) && !any(isinf(r_uv));
-}
-
 float specular_reconnect_world_hit(vec3 origin, vec3 direction, float hit_distance, float cell_size, out vec3 r_sample_position, out float r_distance, out float r_border_distance) {
 	r_border_distance = 0.0;
 	mat4 projection = scene_data.projection[params.view_index];
 	vec3 estimate = origin + direction * hit_distance;
 	vec2 uv;
-	if (hit_distance <= 0.0 || !specular_clip_to_uv(projection * vec4(estimate, 1.0), uv)) {
+	if (hit_distance <= 0.0 || !screen_history_clip_to_uv(projection * vec4(estimate, 1.0), uv)) {
 		return 0.0;
 	}
 	vec2 size = vec2(params.screen_size);
@@ -184,7 +175,7 @@ float specular_reconnect_world_hit(vec3 origin, vec3 direction, float hit_distan
 		return 0.0;
 	}
 	vec3 endpoint = origin + direction * r_distance;
-	if (!specular_clip_to_uv(projection * vec4(endpoint, 1.0), uv)) {
+	if (!screen_history_clip_to_uv(projection * vec4(endpoint, 1.0), uv)) {
 		return 0.0;
 	}
 	anchor_uv = clamp(uv, margin, 1.0 - margin);
@@ -236,86 +227,6 @@ float specular_contact_confidence(vec3 origin, vec3 direction, vec3 endpoint, ve
 	return mix(confidence, 1.0, smoothstep(contact_range * 0.35, contact_range, ray_distance));
 }
 
-float specular_sample_screen_radiance(vec3 current_view, bool reconnected, float border_distance, out vec3 r_radiance) {
-	r_radiance = vec3(0.0);
-	vec3 endpoint_world = (scene_data.cam_transform * vec4(current_view, 1.0)).xyz;
-	vec3 previous_view = (scene_data.previous_cam_inv_transform * vec4(endpoint_world, 1.0)).xyz;
-	mat4 previous_projection = scene_data.previous_projection[params.view_index];
-	vec4 previous_clip = previous_projection * vec4(previous_view, 1.0);
-	vec2 current_raster_uv;
-	vec2 previous_raster_uv;
-	if (!specular_clip_to_uv(scene_data.projection[params.view_index] * vec4(current_view, 1.0), current_raster_uv) ||
-			!specular_clip_to_uv(previous_clip, previous_raster_uv)) {
-		return 0.0;
-	}
-	float expected_previous_depth = previous_clip.z / previous_clip.w;
-	if (isnan(expected_previous_depth) || isinf(expected_previous_depth) || expected_previous_depth < 0.0 || expected_previous_depth > 1.0) {
-		return 0.0;
-	}
-
-	ivec2 history_size = params.screen_size;
-
-	ivec2 endpoint_pixel = clamp(ivec2(floor(current_raster_uv * vec2(params.screen_size))), ivec2(0), params.screen_size - ivec2(1));
-	float endpoint_roughness_dynamic = texelFetch(sampler2D(detail_normal_roughness_buffer, linear_sampler), endpoint_pixel, 0).a;
-	bool dynamic_endpoint = endpoint_roughness_dynamic > 0.5;
-	vec2 history_uv = previous_raster_uv;
-	float object_motion_pixels = 0.0;
-	if ((params.flags & SCREEN_PROBE_FLAG_DIRECTIONAL_MOTION_VALID) != 0u) {
-		vec2 endpoint_velocity = texelFetch(sampler2D(specular_velocity_buffer, linear_sampler), endpoint_pixel, 0).xy;
-		if (!any(isnan(endpoint_velocity)) && !any(isinf(endpoint_velocity))) {
-			history_uv = current_raster_uv + endpoint_velocity + (scene_data.taa_jitter_uv.zw - scene_data.taa_jitter_uv.xy);
-			object_motion_pixels = length((history_uv - previous_raster_uv) * vec2(history_size));
-		}
-	} else if (dynamic_endpoint) {
-		return 0.0;
-	}
-
-	vec2 half_texel = 0.5 / vec2(history_size);
-	if (any(lessThan(history_uv, half_texel)) || any(greaterThan(history_uv, vec2(1.0) - half_texel))) {
-		return 0.0;
-	}
-	float motion_confidence = mix(1.0, 0.2, smoothstep(1.0, 24.0, object_motion_pixels));
-	if (dynamic_endpoint) {
-		motion_confidence *= 0.9;
-	}
-	if (!(motion_confidence >= 0.75)) {
-		return 0.0;
-	}
-	ivec2 previous_depth_position = clamp(ivec2(floor(history_uv * vec2(history_size))), ivec2(0), history_size - ivec2(1));
-	float actual_previous_depth = texelFetch(sampler2D(specular_previous_depth_buffer, linear_sampler), previous_depth_position, 0).r;
-	// Convert the view-space history tolerance to device depth for this projection.
-	float depth_per_meter = abs(previous_projection[2][2] - expected_previous_depth * previous_projection[2][3]) / previous_clip.w;
-	float depth_tolerance = max(2e-7, depth_per_meter * max(0.04, abs(previous_view.z) * 0.01));
-	if (actual_previous_depth <= 0.0 || !(abs(actual_previous_depth - expected_previous_depth) < depth_tolerance)) {
-		return 0.0;
-	}
-
-	vec3 screen_radiance = textureLod(sampler2D(specular_screen_radiance_buffer, linear_sampler), history_uv, 0.0).rgb;
-	if (any(isnan(screen_radiance)) || any(isinf(screen_radiance)) || any(lessThan(screen_radiance, vec3(0.0)))) {
-		return 0.0;
-	}
-	float exposure_scale = clamp(params.specular_eye_offset_exposure.w, 1.0 / 16.0, 16.0);
-	r_radiance = screen_radiance * exposure_scale;
-	vec2 edge_texels = min(min(history_uv, 1.0 - history_uv), min(current_raster_uv, 1.0 - current_raster_uv)) * vec2(history_size);
-	float edge_weight = smoothstep(0.5, max(2.0, 0.025 * float(min(history_size.x, history_size.y))), min(edge_texels.x, edge_texels.y));
-	if (!reconnected || (edge_weight == 1.0 && border_distance == 0.0)) {
-		return edge_weight;
-	}
-	if (dynamic_endpoint || endpoint_roughness_dynamic < 0.6 * (127.0 / 255.0)) {
-		return border_distance > 0.0 ? 0.0 : edge_weight;
-	}
-	// Extend low-frequency lighting across the edge only while the visible patch agrees.
-	vec2 span = sign(0.5 - history_uv) * clamp(border_distance, 8.0, 24.0) / vec2(history_size);
-	vec3 x_sample = textureLod(sampler2D(specular_screen_radiance_buffer, linear_sampler), history_uv + vec2(span.x, 0.0), 0.0).rgb;
-	vec3 y_sample = textureLod(sampler2D(specular_screen_radiance_buffer, linear_sampler), history_uv + vec2(0.0, span.y), 0.0).rgb;
-	vec3 diagonal_sample = textureLod(sampler2D(specular_screen_radiance_buffer, linear_sampler), history_uv + span * vec2(0.5, 1.5), 0.0).rgb;
-	vec3 lo = min(min(screen_radiance, x_sample), min(y_sample, diagonal_sample));
-	vec3 hi = max(max(screen_radiance, x_sample), max(y_sample, diagonal_sample));
-	vec3 contrast = (hi - lo) / max(hi, vec3(1e-5));
-	float agreement = 1.0 - smoothstep(0.05, 0.2, max(contrast.x, max(contrast.y, contrast.z)));
-	return border_distance > 0.0 ? agreement : mix(edge_weight, 1.0, agreement);
-}
-
 vec3 specular_view_direction(vec3 view_position) {
 	vec3 eye_to_surface = view_position - params.specular_eye_offset_exposure.xyz;
 	float eye_distance_squared = dot(eye_to_surface, eye_to_surface);
@@ -333,7 +244,7 @@ vec4 specular_trace_ray(ivec2 screen_position, float origin_depth, vec3 origin_n
 		if (trace_screen_detail(view_position, ray_direction, SCREEN_PROBE_SPECULAR_DETAIL_TRACE_MAX_DISTANCE, endpoint, endpoint_normal)) {
 			float confidence = dynamic_surface ? specular_contact_confidence(view_position, ray_direction, endpoint, endpoint_normal) : 1.0;
 			if (confidence > 1e-4) {
-				screen_weight = confidence * specular_sample_screen_radiance(endpoint, false, 0.0, screen_radiance);
+				screen_weight = confidence * sample_screen_radiance(endpoint, false, 0.0, screen_radiance);
 				if (screen_weight > 0.0) {
 					screen_distance = length(endpoint - view_position);
 				}
@@ -355,7 +266,7 @@ vec4 specular_trace_ray(ivec2 screen_position, float origin_depth, vec3 origin_n
 			float match = screen_history_valid ? specular_reconnect_world_hit(view_position, ray_direction, world_distance, cell_size, sample_position, refined_distance, border_distance) : 0.0;
 			if (match > screen_weight && (screen_distance == 0.0 || abs(refined_distance - screen_distance) <= cell_size)) {
 				vec3 recovered_radiance;
-				float recovered_weight = match * specular_sample_screen_radiance(sample_position, true, border_distance, recovered_radiance);
+				float recovered_weight = match * sample_screen_radiance(sample_position, true, border_distance, recovered_radiance);
 				if (recovered_weight > screen_weight) {
 					screen_weight = recovered_weight;
 					screen_radiance = recovered_radiance;
@@ -503,7 +414,7 @@ void specular_trace_main() {
 	bool use_emitters = broad && (params.flags & SCREEN_PROBE_FLAG_EMITTER_HISTORY_VALID) != 0u;
 	vec2 previous_pixel = vec2(screen_position) + 0.5;
 	if ((interleaved || use_emitters) && (params.flags & SCREEN_PROBE_FLAG_DIRECTIONAL_MOTION_VALID) != 0u) {
-		vec2 velocity = texelFetch(sampler2D(specular_velocity_buffer, linear_sampler), screen_position, 0).xy;
+		vec2 velocity = texelFetch(sampler2D(screen_velocity_buffer, linear_sampler), screen_position, 0).xy;
 		previous_pixel += velocity * vec2(params.screen_size);
 		vec2 previous = origin_uv + clamp(velocity * 1.5, vec2(-0.05), vec2(0.05));
 		bool on_screen = all(greaterThanEqual(previous, vec2(0.0))) && all(lessThan(previous, vec2(1.0)));
