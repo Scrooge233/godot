@@ -141,7 +141,14 @@ public:
 			};
 		};
 
-		uint32_t packed_2;
+		union {
+			uint32_t packed_2;
+
+			struct {
+				uint32_t hddagi_double_sided : 1;
+				uint32_t pad : 31;
+			};
+		};
 	};
 
 	struct UbershaderConstants {

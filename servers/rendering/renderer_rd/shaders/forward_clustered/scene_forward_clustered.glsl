@@ -3006,6 +3006,17 @@ void fragment_shader(in SceneData scene_data) {
 				bit_normal |= uint(1 << (i + 6));
 			}
 		}
+		if (sc_hddagi_double_sided()) {
+			for (int i = 0; i < facing_direction_count; i++) {
+				float dp = dot(-cam_geom_normal, hddagi_surface_normal(uint(i)));
+				if (i < 6 && dp > inclusive_threshold) {
+					bit_normal |= uint(1 << i);
+				}
+				if (dp > exclusive_threshold) {
+					bit_normal |= uint(1 << (i + 6));
+				}
+			}
+		}
 
 #ifdef NO_IMAGE_ATOMICS
 		imageStore(geom_normal_bits, igrid_pos, uvec4(imageLoad(geom_normal_bits, igrid_pos).r | bit_normal));
@@ -3018,7 +3029,7 @@ void fragment_shader(in SceneData scene_data) {
 		uint albedo16 = channels.r | (channels.g << 5u) | (channels.b << 11u);
 		for (int i = 0; i < 6; i++) {
 			float d = dot(cam_normal, vec3(hddagi_axis_direction(uint(i))));
-			if (d > 0.0) {
+			if (d > 0.0 || (sc_hddagi_double_sided() && d < 0.0)) {
 				ivec3 store_pos = igrid_pos >> 1;
 				store_pos.z = store_pos.z * 6 + i;
 				imageStore(albedo_volume_grid, store_pos, uvec4(albedo16));

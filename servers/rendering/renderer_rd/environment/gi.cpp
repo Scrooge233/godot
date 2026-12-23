@@ -745,7 +745,9 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 	}
 	Cascade &cc = cascades[cascade];
 	const bool settled = rigid_region && !rigid_cache.is_moving();
-	uint32_t required = MIN(solid_cell_count, MAX(1u, cc.voxel_page_count * REGION_CELLS * REGION_CELLS * REGION_CELLS));
+	// A double-sided thin surface can create one ProcessVoxel on each side of
+	// the same occupied voxel. Keep room for both empty-side light cells.
+	uint32_t required = MIN(solid_cell_count * 2u, MAX(1u, cc.voxel_page_count * REGION_CELLS * REGION_CELLS * REGION_CELLS));
 	uint32_t capacity = Math::next_power_of_2(required);
 	const bool reuse_prefix = rigid_region && cc.rigid_prefix_size == size && cc.rigid_prefix_from == from && cc.light_capacity >= capacity && (!settled || cc.light_capacity == capacity);
 	const uint32_t dispatch[4] = { 0, 1, 1, 0 };
@@ -854,7 +856,7 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 	push_constant.region_world_pos[1] = region_ofs[1];
 	push_constant.region_world_pos[2] = region_ofs[2];
 
-	push_constant.maximum_light_cells = MIN(solid_cell_count, reuse_prefix ? cc.light_capacity : light_capacity_render);
+	push_constant.maximum_light_cells = MIN(solid_cell_count * 2u, reuse_prefix ? cc.light_capacity : light_capacity_render);
 	push_constant.cascade_count = cascades.size();
 
 	push_constant.ray_hit_cache_frames = frames_to_converge;

@@ -54,6 +54,10 @@ uint sc_packed_1() {
 	return draw_call.sc_packed_1;
 }
 
+uint sc_packed_2() {
+	return draw_call.sc_packed_2;
+}
+
 uint uc_cull_mode() {
 	return (draw_call.uc_packed_0 >> 0) & 3U;
 }
@@ -63,6 +67,7 @@ uint uc_cull_mode() {
 // Pull the constants from the pipeline's specialization constants.
 layout(constant_id = 0) const uint pso_sc_packed_0 = 0;
 layout(constant_id = 1) const uint pso_sc_packed_1 = 0;
+layout(constant_id = 3) const bool pso_hddagi_double_sided = false;
 
 uint sc_packed_0() {
 	return pso_sc_packed_0;
@@ -70,6 +75,10 @@ uint sc_packed_0() {
 
 uint sc_packed_1() {
 	return pso_sc_packed_1;
+}
+
+uint sc_packed_2() {
+	return pso_hddagi_double_sided ? 1U : 0U;
 }
 
 #endif
@@ -152,6 +161,10 @@ bool sc_use_lightmap_specular() {
 
 bool sc_material_feedback() {
 	return ((sc_packed_1() >> 7) & 1U) != 0;
+}
+
+bool sc_hddagi_double_sided() {
+	return (sc_packed_2() & 1U) != 0U;
 }
 
 float sc_luminance_multiplier() {
