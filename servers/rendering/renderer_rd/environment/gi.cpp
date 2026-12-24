@@ -510,29 +510,26 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 		active_slot_map.resize(dense_probe_count * cascades.size());
 		active_slot_map.fill(0xFFFFFFFFu);
 		active_slot_map_buffer = RD::get_singleton()->storage_buffer_create(active_slot_map.size() * sizeof(uint32_t), active_slot_map.to_byte_array());
-		active_positions_buffer = RD::get_singleton()->storage_buffer_create(ACTIVE_PROBE_CAPACITY * sizeof(uint32_t) * 4);
-		Vector<uint32_t> active_select_keys;
-		active_select_keys.resize(ACTIVE_PROBE_CAPACITY * 4);
-		active_select_keys.fill(0xFFFFFFFFu);
-		active_select_keys_buffer = RD::get_singleton()->storage_buffer_create(active_select_keys.size() * sizeof(uint32_t), active_select_keys.to_byte_array());
-		Vector<uint32_t> active_select_states;
-		active_select_states.resize(ACTIVE_PROBE_CAPACITY * 4);
-		active_select_states.fill(0u);
-		active_select_states_buffer = RD::get_singleton()->storage_buffer_create(active_select_states.size() * sizeof(uint32_t), active_select_states.to_byte_array());
-		Vector<uint32_t> active_free_slot_data;
-		active_free_slot_data.resize(ACTIVE_PROBE_CAPACITY);
+		Vector<uint32_t> active_slot_data;
+		active_slot_data.resize(ACTIVE_PROBE_CAPACITY * 12);
+		active_slot_data.fill(0u);
 		for (uint32_t slot = 0; slot < ACTIVE_PROBE_CAPACITY; slot++) {
-			active_free_slot_data.write[slot] = ACTIVE_PROBE_CAPACITY - slot - 1u;
+			active_slot_data.write[slot * 12 + 0] = 0xFFFFFFFFu;
+			active_slot_data.write[slot * 12 + 1] = 0xFFFFFFFFu;
+			active_slot_data.write[slot * 12 + 2] = 0xFFFFFFFFu;
+			active_slot_data.write[slot * 12 + 3] = 0xFFFFFFFFu;
+		}
+		active_slot_data_buffer = RD::get_singleton()->storage_buffer_create(active_slot_data.size() * sizeof(uint32_t), active_slot_data.to_byte_array());
+		Vector<uint32_t> active_free_slot_data;
+		active_free_slot_data.resize(ACTIVE_PROBE_CAPACITY + 1);
+		active_free_slot_data.write[0] = ACTIVE_PROBE_CAPACITY;
+		for (uint32_t slot = 0; slot < ACTIVE_PROBE_CAPACITY; slot++) {
+			active_free_slot_data.write[slot + 1] = ACTIVE_PROBE_CAPACITY - slot - 1u;
 		}
 		active_free_slots_buffer = RD::get_singleton()->storage_buffer_create(active_free_slot_data.size() * sizeof(uint32_t), active_free_slot_data.to_byte_array());
-		Vector<uint32_t> active_free_slot_count;
-		active_free_slot_count.push_back(ACTIVE_PROBE_CAPACITY);
-		active_free_slot_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t), active_free_slot_count.to_byte_array());
 		active_select_flags_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
 		active_select_candidates_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
-		active_select_candidate_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t));
-		active_select_new_candidates_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
-		active_select_new_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t));
+		active_select_counts_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t) * 2);
 		active_slots.resize(ACTIVE_PROBE_CAPACITY);
 		active_valid_slot_indices.resize(ACTIVE_PROBE_CAPACITY);
 		active_valid_slot_indices.fill(0xFFFFFFFFu);
@@ -1123,17 +1120,12 @@ GI::HDDAGI::~HDDAGI() {
 			RD::get_singleton()->free_rid(texture);
 		}
 	}
-	RD::get_singleton()->free_rid(active_positions_buffer);
+	RD::get_singleton()->free_rid(active_slot_data_buffer);
 	RD::get_singleton()->free_rid(active_slot_map_buffer);
 	RD::get_singleton()->free_rid(active_select_flags_buffer);
-	RD::get_singleton()->free_rid(active_select_keys_buffer);
-	RD::get_singleton()->free_rid(active_select_states_buffer);
 	RD::get_singleton()->free_rid(active_free_slots_buffer);
-	RD::get_singleton()->free_rid(active_free_slot_count_buffer);
 	RD::get_singleton()->free_rid(active_select_candidates_buffer);
-	RD::get_singleton()->free_rid(active_select_candidate_count_buffer);
-	RD::get_singleton()->free_rid(active_select_new_candidates_buffer);
-	RD::get_singleton()->free_rid(active_select_new_count_buffer);
+	RD::get_singleton()->free_rid(active_select_counts_buffer);
 	for (RID buffer : active_job_buffers) {
 		RD::get_singleton()->free_rid(buffer);
 	}
@@ -1435,7 +1427,7 @@ void GI::HDDAGI::update_active_probe_selection(const Transform3D &p_cam_transfor
 			active_slot_map_ptr[map_index] = slot;
 		}
 	}
-	RD::get_singleton()->buffer_update(active_positions_buffer, 0, positions.size() * sizeof(uint32_t), positions.ptr());
+	RD::get_singleton()->buffer_update(active_slot_data_buffer, 0, positions.size() * sizeof(uint32_t), positions.ptr());
 	RD::get_singleton()->buffer_update(active_slot_map_buffer, 0, active_slot_map.size() * sizeof(uint32_t), active_slot_map.ptr());
 
 	for (uint32_t cascade_index = 0; cascade_index < cascades.size(); cascade_index++) {
@@ -1490,8 +1482,7 @@ void GI::HDDAGI::update_active_probe_selection_gpu(uint32_t p_view_count) {
 	const uint32_t frame_token = active_probe_frame + 1u;
 
 	rd->buffer_clear(active_select_flags_buffer, 0, candidate_count * sizeof(uint32_t));
-	rd->buffer_clear(active_select_candidate_count_buffer, 0, sizeof(uint32_t));
-	rd->buffer_clear(active_select_new_count_buffer, 0, sizeof(uint32_t));
+	rd->buffer_clear(active_select_counts_buffer, 0, sizeof(uint32_t) * 2);
 	rd->buffer_clear(active_slot_map_buffer, 0, candidate_count * sizeof(uint32_t));
 
 	HDDAGIShader::IntegratePushConstant push_constant = {};
@@ -1511,16 +1502,11 @@ void GI::HDDAGI::update_active_probe_selection_gpu(uint32_t p_view_count) {
 		LocalVector<RD::Uniform> uniforms;
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, active_select_flags_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, p_camera));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, active_select_keys_buffer));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, active_select_states_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, active_slot_data_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, active_select_candidates_buffer));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, active_select_candidate_count_buffer));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, active_select_new_candidates_buffer));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, active_select_new_count_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, active_select_counts_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, active_slot_map_buffer));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_positions_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_jobs));
-		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, active_free_slot_count_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, active_free_slots_buffer));
 		if (p_mode == HDDAGIShader::ACTIVE_SELECT_MODE_CLEANUP) {
 			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, active_radiance_data));
@@ -1859,7 +1845,7 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, voxel_data),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, voxel_page_table),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, active_job_buffers[i]),
-				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, active_positions_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, active_slot_data_buffer),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, active_radiance_data),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, active_hit_cache_data),
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, active_hit_version_data),

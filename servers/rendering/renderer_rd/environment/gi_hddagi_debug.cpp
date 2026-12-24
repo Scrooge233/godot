@@ -167,7 +167,7 @@ void GI::HDDAGI::debug_probes(RID p_framebuffer, uint32_t p_view_count, const Pr
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, debug_probes_state_buffer),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, active_radiance_data),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, active_slot_map_buffer),
-			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_select_states_buffer));
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_slot_data_buffer));
 
 	RD::get_singleton()->draw_command_begin_label("Debug HDDAGI Dense SH and Active World Probes");
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_framebuffer);

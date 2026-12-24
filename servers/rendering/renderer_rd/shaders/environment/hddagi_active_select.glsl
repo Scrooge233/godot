@@ -26,55 +26,36 @@ layout(set = 0, binding = 2, std140) uniform ActiveSelectCamera {
 }
 active_select_camera;
 
-layout(set = 0, binding = 3, std430) restrict buffer ActiveSelectKeys {
-	uvec4 data[];
+struct ActiveSelectSlot {
+	uvec4 key;
+	uvec4 state;
+	ivec4 position;
+};
+layout(set = 0, binding = 3, std430) restrict buffer ActiveSelectSlots {
+	ActiveSelectSlot data[];
 }
-active_select_keys;
-
-layout(set = 0, binding = 4, std430) restrict buffer ActiveSelectStates {
-	uvec4 data[];
-}
-active_select_states;
+active_select_slots;
 
 layout(set = 0, binding = 5, std430) restrict buffer ActiveSelectCandidates {
 	uint data[];
 }
 active_select_candidates;
 
-layout(set = 0, binding = 6, std430) restrict buffer ActiveSelectCandidateCount {
-	uint value;
+layout(set = 0, binding = 6, std430) restrict buffer ActiveSelectCounts {
+	uint candidate_count;
+	uint new_count;
 }
-active_select_candidate_count;
-
-layout(set = 0, binding = 7, std430) restrict buffer ActiveSelectNewCandidates {
-	uint data[];
-}
-active_select_new_candidates;
-
-layout(set = 0, binding = 8, std430) restrict buffer ActiveSelectNewCount {
-	uint value;
-}
-active_select_new_count;
+active_select_counts;
 
 layout(set = 0, binding = 9, std430) restrict buffer ActiveSelectSlotMap {
 	uint data[];
 }
 active_select_slot_map;
 
-layout(set = 0, binding = 10, std430) restrict buffer ActiveSelectPositions {
-	ivec4 data[];
-}
-active_select_positions;
-
 layout(set = 0, binding = 11, std430) restrict buffer ActiveSelectJobs {
 	uint data[];
 }
 active_select_jobs;
-
-layout(set = 0, binding = 14, std430) restrict buffer ActiveSelectFreeSlotCount {
-	uint value;
-}
-active_select_free_slot_count;
 
 layout(set = 0, binding = 15, std430) restrict buffer ActiveSelectFreeSlots {
 	uint data[];
@@ -175,7 +156,7 @@ void active_select_write_position(uint slot, uint global_candidate, uvec4 key) {
 	uint dense_count = active_select_dense_count();
 	uint local_index = global_candidate - key.w * dense_count;
 	ivec3 local = ivec3(local_index % uint(params.probe_axis_size.x), (local_index / uint(params.probe_axis_size.x)) % uint(params.probe_axis_size.y), local_index / uint(params.probe_axis_size.x * params.probe_axis_size.y));
-	active_select_positions.data[slot] = ivec4(local, int(key.w));
+	active_select_slots.data[slot].position = ivec4(local, int(key.w));
 }
 
 void main() {
@@ -192,14 +173,14 @@ void main() {
 	if (slot >= ACTIVE_PROBE_CAPACITY) {
 		return;
 	}
-	uvec4 state = active_select_states.data[slot];
+	uvec4 state = active_select_slots.data[slot].state;
 	if ((state.w & ACTIVE_SLOT_VALID) == 0u) {
 		return;
 	}
 	uint global_candidate;
-	if (active_select_key_to_candidate(active_select_keys.data[slot], global_candidate)) {
+	if (active_select_key_to_candidate(active_select_slots.data[slot].key, global_candidate)) {
 		active_select_slot_map.data[global_candidate] = slot;
-		active_select_write_position(slot, global_candidate, active_select_keys.data[slot]);
+		active_select_write_position(slot, global_candidate, active_select_slots.data[slot].key);
 	}
 	return;
 #endif
@@ -234,7 +215,7 @@ void main() {
 		return;
 	}
 	if (active_select_flags.data[candidate_index] != 0u) {
-		uint write_index = atomicAdd(active_select_candidate_count.value, 1u);
+		uint write_index = atomicAdd(active_select_counts.candidate_count, 1u);
 		active_select_candidates.data[write_index] = candidate_index;
 	}
 	return;
@@ -242,19 +223,19 @@ void main() {
 
 #ifdef MODE_ACTIVE_SELECT_MATCH
 	uint candidate_list_index = gl_GlobalInvocationID.x;
-	if (candidate_list_index >= active_select_candidate_count.value) {
+	if (candidate_list_index >= active_select_counts.candidate_count) {
 		return;
 	}
 	uint global_candidate = active_select_candidates.data[candidate_list_index];
 	uvec4 key = active_select_key(global_candidate);
 	uint slot = active_select_slot_map.data[global_candidate];
-	if (slot != 0xFFFFFFFFu && all(equal(active_select_keys.data[slot], key)) && (active_select_states.data[slot].w & ACTIVE_SLOT_VALID) != 0u) {
-		active_select_states.data[slot].z = uint(params.global_frame);
+	if (slot != 0xFFFFFFFFu && all(equal(active_select_slots.data[slot].key, key)) && (active_select_slots.data[slot].state.w & ACTIVE_SLOT_VALID) != 0u) {
+		active_select_slots.data[slot].state.z = uint(params.global_frame);
 		active_select_write_position(slot, global_candidate, key);
 		return;
 	}
-	uint write_index = atomicAdd(active_select_new_count.value, 1u);
-	active_select_new_candidates.data[write_index] = global_candidate;
+	uint write_index = atomicAdd(active_select_counts.new_count, 1u);
+	active_select_flags.data[write_index] = global_candidate;
 	return;
 #endif
 
@@ -263,17 +244,17 @@ void main() {
 	if (stale_slot >= ACTIVE_PROBE_CAPACITY) {
 		return;
 	}
-	uvec4 state = active_select_states.data[stale_slot];
+	uvec4 state = active_select_slots.data[stale_slot].state;
 	if ((state.w & ACTIVE_SLOT_VALID) != 0u && uint(params.global_frame) - state.z > ACTIVE_SLOT_RETENTION_FRAMES) {
 		uint stale_candidate;
-		if (active_select_key_to_candidate(active_select_keys.data[stale_slot], stale_candidate)) {
+		if (active_select_key_to_candidate(active_select_slots.data[stale_slot].key, stale_candidate)) {
 			active_select_slot_map.data[stale_candidate] = 0xFFFFFFFFu;
 		}
-		active_select_keys.data[stale_slot] = uvec4(0xFFFFFFFFu);
-		active_select_states.data[stale_slot] = uvec4(0u);
-		uint free_index = atomicAdd(active_select_free_slot_count.value, 1u);
+		active_select_slots.data[stale_slot].key = uvec4(0xFFFFFFFFu);
+		active_select_slots.data[stale_slot].state = uvec4(0u);
+		uint free_index = atomicAdd(active_select_free_slots.data[0], 1u);
 		if (free_index < ACTIVE_PROBE_CAPACITY) {
-			active_select_free_slots.data[free_index] = stale_slot;
+			active_select_free_slots.data[free_index + 1u] = stale_slot;
 		}
 		ivec2 atlas_base = ivec2(int(stale_slot & 127u) * 16, int(stale_slot >> 7u) * 16);
 		for (uint direction_index = 0u; direction_index < 256u; direction_index++) {
@@ -286,14 +267,14 @@ void main() {
 
 #ifdef MODE_ACTIVE_SELECT_ASSIGN
 	uint new_candidate_index = gl_GlobalInvocationID.x;
-	if (new_candidate_index >= active_select_new_count.value) {
+	if (new_candidate_index >= active_select_counts.new_count) {
 		return;
 	}
-	uint global_candidate = active_select_new_candidates.data[new_candidate_index];
+	uint global_candidate = active_select_flags.data[new_candidate_index];
 	uvec4 key = active_select_key(global_candidate);
-	uint free_count = atomicAdd(active_select_free_slot_count.value, 0u);
+	uint free_count = atomicAdd(active_select_free_slots.data[0], 0u);
 	while (free_count > 0u) {
-		uint observed_count = atomicCompSwap(active_select_free_slot_count.value, free_count, free_count - 1u);
+		uint observed_count = atomicCompSwap(active_select_free_slots.data[0], free_count, free_count - 1u);
 		if (observed_count == free_count) {
 			break;
 		}
@@ -302,9 +283,9 @@ void main() {
 	if (free_count == 0u) {
 		return;
 	}
-	uint slot = active_select_free_slots.data[free_count - 1u];
-	active_select_keys.data[slot] = key;
-	active_select_states.data[slot] = uvec4(0u, 0u, uint(params.global_frame), ACTIVE_SLOT_VALID | ACTIVE_SLOT_INITIALIZED);
+	uint slot = active_select_free_slots.data[free_count];
+	active_select_slots.data[slot].key = key;
+	active_select_slots.data[slot].state = uvec4(0u, 0u, uint(params.global_frame), ACTIVE_SLOT_VALID | ACTIVE_SLOT_INITIALIZED);
 	active_select_slot_map.data[global_candidate] = slot;
 	active_select_write_position(slot, global_candidate, key);
 	return;
@@ -322,9 +303,9 @@ void main() {
 	for (uint pass = 0u; pass < 2u; pass++) {
 		for (uint step = gl_LocalInvocationIndex; step < ACTIVE_PROBE_CAPACITY; step += 64u) {
 			uint slot = step;
-			uvec4 state = active_select_states.data[slot];
+			uvec4 state = active_select_slots.data[slot].state;
 			bool initialized = (state.w & ACTIVE_SLOT_INITIALIZED) != 0u;
-			if ((state.w & ACTIVE_SLOT_VALID) == 0u || initialized != (pass == 0u) || active_select_keys.data[slot].w != params.cascade) {
+			if ((state.w & ACTIVE_SLOT_VALID) == 0u || initialized != (pass == 0u) || active_select_slots.data[slot].key.w != params.cascade) {
 				continue;
 			}
 			if (state.x == uint(params.global_frame)) {
@@ -333,9 +314,9 @@ void main() {
 			uint job_index = atomicAdd(active_select_job_count, 1u);
 			if (job_index < params.dense_updates_per_cascade) {
 				uint direction_offset = state.y & 255u;
-				active_select_states.data[slot].x = uint(params.global_frame);
-				active_select_states.data[slot].y = (direction_offset + params.dense_rays_per_update) & 255u;
-				active_select_states.data[slot].w = ACTIVE_SLOT_VALID;
+				active_select_slots.data[slot].state.x = uint(params.global_frame);
+				active_select_slots.data[slot].state.y = (direction_offset + params.dense_rays_per_update) & 255u;
+				active_select_slots.data[slot].state.w = ACTIVE_SLOT_VALID;
 				active_select_jobs.data[job_index] = slot | (direction_offset << 16u) | (initialized ? 0x80000000u : 0u);
 			}
 		}

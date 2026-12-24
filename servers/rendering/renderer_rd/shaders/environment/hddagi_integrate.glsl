@@ -87,8 +87,13 @@ layout(set = 0, binding = 4, std430) readonly restrict buffer ActiveJobs {
 	uint data[];
 }
 active_jobs;
+struct ActiveProbeSlotData {
+	uvec4 key;
+	uvec4 state;
+	ivec4 position;
+};
 layout(set = 0, binding = 5, std430) readonly restrict buffer ActivePositions {
-	ivec4 data[];
+	ActiveProbeSlotData data[];
 }
 active_positions;
 layout(rgba16f, set = 0, binding = 6) uniform restrict image2D active_radiance;
@@ -260,7 +265,7 @@ void main() {
 	uint slot = raw_job & 0x3FFFu;
 	uint direction_offset = (raw_job >> 16u) & 255u;
 	bool initialize = (raw_job & 0x80000000u) != 0u;
-	ivec4 active_position = active_positions.data[slot];
+	ivec4 active_position = active_positions.data[slot].position;
 	int cascade = active_position.w;
 	uint slot_x = slot & 127u;
 	uint slot_y = slot >> 7u;

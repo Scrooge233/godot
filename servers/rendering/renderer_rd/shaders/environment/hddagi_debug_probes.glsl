@@ -102,8 +102,13 @@ layout(set = 0, binding = 9, std430) readonly buffer ActiveSlotMap {
 	uint data[];
 }
 active_slot_map;
+struct ActiveProbeSlotData {
+	uvec4 key;
+	uvec4 state;
+	ivec4 position;
+};
 layout(set = 0, binding = 10, std430) readonly buffer ActiveSlotStates {
-	uvec4 data[];
+	ActiveProbeSlotData data[];
 }
 active_slot_states;
 
@@ -162,7 +167,7 @@ void main() {
 	}
 	uint dense_count = uint(params.probe_axis_size.x * params.probe_axis_size.y * params.probe_axis_size.z);
 	uint slot = active_slot_map.data[uint(params.cascade) * dense_count + uint(probe_index)];
-	uvec4 state = slot != 0xFFFFFFFFu ? active_slot_states.data[slot] : uvec4(0u);
+	uvec4 state = slot != 0xFFFFFFFFu ? active_slot_states.data[slot].state : uvec4(0u);
 	if ((state.w & 1u) != 0u && n.y >= 0.0) {
 		ivec2 atlas_base = ivec2((slot & 127u) * 16u, (slot >> 7u) * 16u);
 		vec2 texel = vec2(atlas_base) + clamp(hddagi_active_equal_area_encode(n) * 16.0, vec2(0.5), vec2(15.5));
