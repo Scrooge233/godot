@@ -97,6 +97,9 @@ void GI::HDDAGI::debug_draw(Ref<RenderSceneBuffersRD> p_render_buffers, const Pr
 
 void GI::HDDAGI::debug_probes(RID p_framebuffer, uint32_t p_view_count, const Projection *p_camera_with_transforms) {
 	ERR_FAIL_COND(p_view_count == 0 || p_view_count > 2);
+	if (cascades.is_empty() || dense_sh_data.is_null() || active_radiance_data.is_null()) {
+		return;
+	}
 	const HDDAGIShader::ProbeDebugMode mode = p_view_count > 1 ? HDDAGIShader::PROBE_DEBUG_PROBES_MULTIVIEW : HDDAGIShader::PROBE_DEBUG_PROBES;
 	if (gi->hddagi_shader.debug_probes_shader_version[mode].is_null()) {
 		return;
@@ -119,30 +122,59 @@ void GI::HDDAGI::debug_probes(RID p_framebuffer, uint32_t p_view_count, const Pr
 	push_constant.band_mask = BAND_POINTS - 2;
 	push_constant.section_arc = Math::TAU / float(push_constant.sections_in_band);
 	push_constant.y_mult = y_mult;
-	push_constant.oct_size = HDDAGI::LIGHTPROBE_OCT_SIZE;
-
-	const Vector3i probe_axis_count = cascade_size / REGION_CELLS + Vector3i(1, 1, 1);
+	const Vector3i probe_axis_count = cascade_size / int(dense_probe_stride) + Vector3i(1, 1, 1);
 	for (int axis = 0; axis < 3; axis++) {
 		push_constant.grid_size[axis] = cascade_size[axis];
 		push_constant.probe_axis_size[axis] = probe_axis_count[axis];
 	}
-	push_constant.cascade = 0;
-	const uint32_t total_points = push_constant.sections_in_band * BAND_POINTS;
-	const uint32_t total_probes = probe_axis_count.x * probe_axis_count.y * probe_axis_count.z;
 
+	push_constant.dense_probe_stride = dense_probe_stride;
+	push_constant.probe_radius = MIN(0.12f, cascades[0].cell_size * float(dense_probe_stride) * 0.15f);
+	push_constant.pad3[0] = active_probe_frame;
+	const uint32_t total_points = push_constant.sections_in_band * BAND_POINTS;
+	const uint32_t dense_probe_count = probe_axis_count.x * probe_axis_count.y * probe_axis_count.z;
+	Vector<uint32_t> probe_states;
+	probe_states.resize(dense_probe_count * 2);
+	uint32_t *states = probe_states.ptrw();
+	for (uint32_t index = 0; index < dense_probe_count; index++) {
+		const uint32_t slot = active_slot_map[index];
+		states[index * 2] = slot;
+		uint32_t flags = 0;
+		if (slot < uint32_t(active_slots.size())) {
+			const ActiveProbeSlot &probe = active_slots[slot];
+			flags = 1u; // Registered in the active atlas.
+			if (!probe.initialized) { // Pending initialization must not read a recycled slot.
+				flags |= 2u;
+				uint32_t age = active_probe_frame - 1u - probe.last_update;
+				if (age < 8u) {
+					flags |= (8u - age) << 8u;
+				}
+			}
+		}
+		states[index * 2 + 1] = flags;
+	}
+	const uint32_t state_bytes = probe_states.size() * sizeof(uint32_t);
+	if (debug_probes_state_buffer.is_null()) {
+		debug_probes_state_buffer = RD::get_singleton()->storage_buffer_create(state_bytes);
+	}
+	RD::get_singleton()->buffer_update(debug_probes_state_buffer, 0, state_bytes, probe_states.ptr());
 	RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
 			gi->hddagi_shader.debug_probes_shader_version[mode], 0,
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 1, cascades_ubo),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 3, MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
 			RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 4, debug_probes_scene_data_ubo),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, get_lightprobe_diffuse_texture()));
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, dense_sh_data),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, debug_probes_state_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, active_radiance_data),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, active_slot_map_buffer),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_select_states_buffer));
 
-	RD::get_singleton()->draw_command_begin_label("Debug HDDAGI World Probes");
+	RD::get_singleton()->draw_command_begin_label("Debug HDDAGI Dense SH and Active World Probes");
 	RD::DrawListID draw_list = RD::get_singleton()->draw_list_begin(p_framebuffer);
 	RD::get_singleton()->draw_list_bind_render_pipeline(draw_list, gi->hddagi_shader.debug_probes_pipeline[mode].get_render_pipeline(RD::INVALID_FORMAT_ID, RD::get_singleton()->framebuffer_get_format(p_framebuffer)));
 	RD::get_singleton()->draw_list_bind_uniform_set(draw_list, uniform_set, 0);
 	RD::get_singleton()->draw_list_set_push_constant(draw_list, &push_constant, sizeof(push_constant));
-	RD::get_singleton()->draw_list_draw(draw_list, false, total_probes, total_points);
+	RD::get_singleton()->draw_list_draw(draw_list, false, dense_probe_count, total_points);
 	RD::get_singleton()->draw_list_end();
 	RD::get_singleton()->draw_command_end_label();
 }

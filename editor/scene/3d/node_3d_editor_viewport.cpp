@@ -7037,7 +7037,7 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Voxels"), VIEW_DISPLAY_DEBUG_HDDAGI, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Requires Dynamic GI to be enabled in Environment to have a visible effect."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Probes"), VIEW_DISPLAY_DEBUG_HDDAGI_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
-			TTRC("Displays the closest cascade of HDDAGI world-space irradiance probes."));
+			TTRC("Displays the closest HDDAGI cascade: Dense SH on the lower hemisphere and initialized Active radiance on the upper hemisphere. Cyan rings mark Active probes; orange rings mark updates and fade over 8 frames."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Screen Probe Irradiance"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Displays resolved screen-probe diffuse irradiance and screen-probe sample locations."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Screen Probe Trace Source"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_COVERAGE, SupportedRenderingMethods::FORWARD_PLUS,
