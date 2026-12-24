@@ -81,6 +81,8 @@ void main() {
 
 #VERSION_DEFINES
 
+#include "hddagi_active_octahedron_inc.glsl"
+
 #include "../oct_inc.glsl"
 
 #define MAX_CASCADES 8

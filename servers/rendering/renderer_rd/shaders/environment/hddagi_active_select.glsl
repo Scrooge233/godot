@@ -7,7 +7,7 @@
 #define REGION_SIZE 8
 #define MAX_CASCADES 8
 #define ACTIVE_PROBE_CAPACITY 16384
-#define ACTIVE_SELECT_MAX_PROBES 32u
+#define ACTIVE_SLOT_RETENTION_FRAMES 8u
 
 #define ACTIVE_SLOT_VALID 1u
 #define ACTIVE_SLOT_INITIALIZED 2u
@@ -71,6 +71,20 @@ layout(set = 0, binding = 11, std430) restrict buffer ActiveSelectJobs {
 }
 active_select_jobs;
 
+layout(set = 0, binding = 14, std430) restrict buffer ActiveSelectFreeSlotCount {
+	uint value;
+}
+active_select_free_slot_count;
+
+layout(set = 0, binding = 15, std430) restrict buffer ActiveSelectFreeSlots {
+	uint data[];
+}
+active_select_free_slots;
+
+#ifdef MODE_ACTIVE_SELECT_CLEANUP
+layout(rgba16f, set = 0, binding = 16) uniform writeonly image2D active_select_radiance;
+#endif
+
 struct ActiveSelectCascadeData {
 	vec3 offset;
 	float to_cell;
@@ -121,13 +135,6 @@ shared uint active_select_job_count;
 shared uint active_select_dense_job_count;
 #endif
 
-uint active_select_hash(uvec4 key) {
-	uint h = key.x * 0x9E3779B9u + key.y;
-	h = (h ^ (h >> 16u)) * 0x85EBCA6Bu + key.z;
-	h = (h ^ (h >> 13u)) * 0xC2B2AE35u + key.w;
-	return (h ^ (h >> 16u)) & (ACTIVE_PROBE_CAPACITY - 1u);
-}
-
 uint active_select_dense_count() {
 	return uint(params.probe_axis_size.x * params.probe_axis_size.y * params.probe_axis_size.z);
 }
@@ -153,6 +160,17 @@ uint active_select_global_index(uvec4 key) {
 	return key.w * active_select_dense_count() + local;
 }
 
+bool active_select_key_to_candidate(uvec4 key, out uint global_candidate) {
+	ivec3 world_base = active_select_cascades.data[key.w].region_world_offset * REGION_SIZE / int(params.dense_probe_stride);
+	ivec3 local_position = ivec3(key.xyz) - world_base;
+	ivec3 axis = params.probe_axis_size;
+	if (any(lessThan(local_position, ivec3(0))) || any(greaterThanEqual(local_position, axis))) {
+		return false;
+	}
+	global_candidate = key.w * active_select_dense_count() + uint(local_position.x) + uint(axis.x) * (uint(local_position.y) + uint(axis.y) * uint(local_position.z));
+	return true;
+}
+
 void active_select_write_position(uint slot, uint global_candidate, uvec4 key) {
 	uint dense_count = active_select_dense_count();
 	uint local_index = global_candidate - key.w * dense_count;
@@ -161,6 +179,31 @@ void active_select_write_position(uint slot, uint global_candidate, uvec4 key) {
 }
 
 void main() {
+#ifdef MODE_ACTIVE_SELECT_CLEAR_MAP
+	uint map_index = gl_GlobalInvocationID.x;
+	if (map_index < uint(params.max_cascades) * active_select_dense_count()) {
+		active_select_slot_map.data[map_index] = 0xFFFFFFFFu;
+	}
+	return;
+#endif
+
+#ifdef MODE_ACTIVE_SELECT_REBUILD_MAP
+	uint slot = gl_GlobalInvocationID.x;
+	if (slot >= ACTIVE_PROBE_CAPACITY) {
+		return;
+	}
+	uvec4 state = active_select_states.data[slot];
+	if ((state.w & ACTIVE_SLOT_VALID) == 0u) {
+		return;
+	}
+	uint global_candidate;
+	if (active_select_key_to_candidate(active_select_keys.data[slot], global_candidate)) {
+		active_select_slot_map.data[global_candidate] = slot;
+		active_select_write_position(slot, global_candidate, active_select_keys.data[slot]);
+	}
+	return;
+#endif
+
 #ifdef MODE_ACTIVE_SELECT_MARK
 	uint local_index = gl_GlobalInvocationID.x;
 	uint dense_count = active_select_dense_count();
@@ -190,7 +233,6 @@ void main() {
 	if (candidate_index >= total_candidates) {
 		return;
 	}
-	active_select_slot_map.data[candidate_index] = 0xFFFFFFFFu;
 	if (active_select_flags.data[candidate_index] != 0u) {
 		uint write_index = atomicAdd(active_select_candidate_count.value, 1u);
 		active_select_candidates.data[write_index] = candidate_index;
@@ -205,19 +247,11 @@ void main() {
 	}
 	uint global_candidate = active_select_candidates.data[candidate_list_index];
 	uvec4 key = active_select_key(global_candidate);
-	uint slot = active_select_hash(key);
-	for (uint probe = 0u; probe < ACTIVE_SELECT_MAX_PROBES; probe++) {
-		uvec4 stored_key = active_select_keys.data[slot];
-		if (stored_key.w == 0xFFFFFFFFu) {
-			break;
-		}
-		if (all(equal(stored_key, key))) {
-			active_select_states.data[slot].z = uint(params.global_frame);
-			active_select_slot_map.data[global_candidate] = slot;
-			active_select_write_position(slot, global_candidate, key);
-			return;
-		}
-		slot = (slot + 1u) & (ACTIVE_PROBE_CAPACITY - 1u);
+	uint slot = active_select_slot_map.data[global_candidate];
+	if (slot != 0xFFFFFFFFu && all(equal(active_select_keys.data[slot], key)) && (active_select_states.data[slot].w & ACTIVE_SLOT_VALID) != 0u) {
+		active_select_states.data[slot].z = uint(params.global_frame);
+		active_select_write_position(slot, global_candidate, key);
+		return;
 	}
 	uint write_index = atomicAdd(active_select_new_count.value, 1u);
 	active_select_new_candidates.data[write_index] = global_candidate;
@@ -229,9 +263,23 @@ void main() {
 	if (stale_slot >= ACTIVE_PROBE_CAPACITY) {
 		return;
 	}
-	if (active_select_keys.data[stale_slot].w != 0xFFFFFFFFu && active_select_states.data[stale_slot].z != uint(params.global_frame)) {
+	uvec4 state = active_select_states.data[stale_slot];
+	if ((state.w & ACTIVE_SLOT_VALID) != 0u && uint(params.global_frame) - state.z > ACTIVE_SLOT_RETENTION_FRAMES) {
+		uint stale_candidate;
+		if (active_select_key_to_candidate(active_select_keys.data[stale_slot], stale_candidate)) {
+			active_select_slot_map.data[stale_candidate] = 0xFFFFFFFFu;
+		}
 		active_select_keys.data[stale_slot] = uvec4(0xFFFFFFFFu);
 		active_select_states.data[stale_slot] = uvec4(0u);
+		uint free_index = atomicAdd(active_select_free_slot_count.value, 1u);
+		if (free_index < ACTIVE_PROBE_CAPACITY) {
+			active_select_free_slots.data[free_index] = stale_slot;
+		}
+		ivec2 atlas_base = ivec2(int(stale_slot & 127u) * 16, int(stale_slot >> 7u) * 16);
+		for (uint direction_index = 0u; direction_index < 256u; direction_index++) {
+			ivec2 direction_bin = ivec2(int(direction_index & 15u), int(direction_index >> 4u));
+			imageStore(active_select_radiance, atlas_base + direction_bin, vec4(0.0));
+		}
 	}
 	return;
 #endif
@@ -243,17 +291,22 @@ void main() {
 	}
 	uint global_candidate = active_select_new_candidates.data[new_candidate_index];
 	uvec4 key = active_select_key(global_candidate);
-	uint slot = active_select_hash(key);
-	for (uint probe = 0u; probe < ACTIVE_SELECT_MAX_PROBES; probe++) {
-		uint previous = atomicCompSwap(active_select_states.data[slot].w, 0u, ACTIVE_SLOT_LOCKED);
-		if (previous == 0u) {
-			active_select_keys.data[slot] = key;
-			active_select_states.data[slot] = uvec4(0u, 0u, uint(params.global_frame), ACTIVE_SLOT_VALID | ACTIVE_SLOT_INITIALIZED);
-			active_select_write_position(slot, global_candidate, key);
-			return;
+	uint free_count = atomicAdd(active_select_free_slot_count.value, 0u);
+	while (free_count > 0u) {
+		uint observed_count = atomicCompSwap(active_select_free_slot_count.value, free_count, free_count - 1u);
+		if (observed_count == free_count) {
+			break;
 		}
-		slot = (slot + 1u) & (ACTIVE_PROBE_CAPACITY - 1u);
+		free_count = observed_count;
 	}
+	if (free_count == 0u) {
+		return;
+	}
+	uint slot = active_select_free_slots.data[free_count - 1u];
+	active_select_keys.data[slot] = key;
+	active_select_states.data[slot] = uvec4(0u, 0u, uint(params.global_frame), ACTIVE_SLOT_VALID | ACTIVE_SLOT_INITIALIZED);
+	active_select_slot_map.data[global_candidate] = slot;
+	active_select_write_position(slot, global_candidate, key);
 	return;
 #endif
 
@@ -266,13 +319,15 @@ void main() {
 		active_select_job_count = 0u;
 	}
 	barrier();
-	uint start = (uint(params.global_frame) * params.dense_updates_per_cascade) & (ACTIVE_PROBE_CAPACITY - 1u);
 	for (uint pass = 0u; pass < 2u; pass++) {
 		for (uint step = gl_LocalInvocationIndex; step < ACTIVE_PROBE_CAPACITY; step += 64u) {
-			uint slot = (start + step) & (ACTIVE_PROBE_CAPACITY - 1u);
+			uint slot = step;
 			uvec4 state = active_select_states.data[slot];
 			bool initialized = (state.w & ACTIVE_SLOT_INITIALIZED) != 0u;
 			if ((state.w & ACTIVE_SLOT_VALID) == 0u || initialized != (pass == 0u) || active_select_keys.data[slot].w != params.cascade) {
+				continue;
+			}
+			if (state.x == uint(params.global_frame)) {
 				continue;
 			}
 			uint job_index = atomicAdd(active_select_job_count, 1u);
@@ -282,9 +337,6 @@ void main() {
 				active_select_states.data[slot].y = (direction_offset + params.dense_rays_per_update) & 255u;
 				active_select_states.data[slot].w = ACTIVE_SLOT_VALID;
 				active_select_jobs.data[job_index] = slot | (direction_offset << 16u) | (initialized ? 0x80000000u : 0u);
-				if (initialized) {
-					active_select_slot_map.data[active_select_global_index(active_select_keys.data[slot])] = slot;
-				}
 			}
 		}
 		barrier();

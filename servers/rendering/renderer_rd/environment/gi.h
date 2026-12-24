@@ -558,6 +558,8 @@ private:
 		RID integrate_lookup_buffer;
 
 		enum {
+			ACTIVE_SELECT_MODE_CLEAR_MAP,
+			ACTIVE_SELECT_MODE_REBUILD_MAP,
 			ACTIVE_SELECT_MODE_MARK,
 			ACTIVE_SELECT_MODE_COMPACT,
 			ACTIVE_SELECT_MODE_MATCH,
@@ -928,6 +930,8 @@ public:
 		RID active_select_flags_buffer;
 		RID active_select_keys_buffer;
 		RID active_select_states_buffer;
+		RID active_free_slots_buffer;
+		RID active_free_slot_count_buffer;
 		RID active_select_candidates_buffer;
 		RID active_select_candidate_count_buffer;
 		RID active_select_new_candidates_buffer;

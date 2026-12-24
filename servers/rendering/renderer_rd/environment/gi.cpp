@@ -515,7 +515,19 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 		active_select_keys.resize(ACTIVE_PROBE_CAPACITY * 4);
 		active_select_keys.fill(0xFFFFFFFFu);
 		active_select_keys_buffer = RD::get_singleton()->storage_buffer_create(active_select_keys.size() * sizeof(uint32_t), active_select_keys.to_byte_array());
-		active_select_states_buffer = RD::get_singleton()->storage_buffer_create(ACTIVE_PROBE_CAPACITY * sizeof(uint32_t) * 4);
+		Vector<uint32_t> active_select_states;
+		active_select_states.resize(ACTIVE_PROBE_CAPACITY * 4);
+		active_select_states.fill(0u);
+		active_select_states_buffer = RD::get_singleton()->storage_buffer_create(active_select_states.size() * sizeof(uint32_t), active_select_states.to_byte_array());
+		Vector<uint32_t> active_free_slot_data;
+		active_free_slot_data.resize(ACTIVE_PROBE_CAPACITY);
+		for (uint32_t slot = 0; slot < ACTIVE_PROBE_CAPACITY; slot++) {
+			active_free_slot_data.write[slot] = ACTIVE_PROBE_CAPACITY - slot - 1u;
+		}
+		active_free_slots_buffer = RD::get_singleton()->storage_buffer_create(active_free_slot_data.size() * sizeof(uint32_t), active_free_slot_data.to_byte_array());
+		Vector<uint32_t> active_free_slot_count;
+		active_free_slot_count.push_back(ACTIVE_PROBE_CAPACITY);
+		active_free_slot_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t), active_free_slot_count.to_byte_array());
 		active_select_flags_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
 		active_select_candidates_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
 		active_select_candidate_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t));
@@ -1116,6 +1128,8 @@ GI::HDDAGI::~HDDAGI() {
 	RD::get_singleton()->free_rid(active_select_flags_buffer);
 	RD::get_singleton()->free_rid(active_select_keys_buffer);
 	RD::get_singleton()->free_rid(active_select_states_buffer);
+	RD::get_singleton()->free_rid(active_free_slots_buffer);
+	RD::get_singleton()->free_rid(active_free_slot_count_buffer);
 	RD::get_singleton()->free_rid(active_select_candidates_buffer);
 	RD::get_singleton()->free_rid(active_select_candidate_count_buffer);
 	RD::get_singleton()->free_rid(active_select_new_candidates_buffer);
@@ -1478,6 +1492,7 @@ void GI::HDDAGI::update_active_probe_selection_gpu(uint32_t p_view_count) {
 	rd->buffer_clear(active_select_flags_buffer, 0, candidate_count * sizeof(uint32_t));
 	rd->buffer_clear(active_select_candidate_count_buffer, 0, sizeof(uint32_t));
 	rd->buffer_clear(active_select_new_count_buffer, 0, sizeof(uint32_t));
+	rd->buffer_clear(active_slot_map_buffer, 0, candidate_count * sizeof(uint32_t));
 
 	HDDAGIShader::IntegratePushConstant push_constant = {};
 	push_constant.grid_size[0] = cascade_size.x;
@@ -1505,11 +1520,26 @@ void GI::HDDAGI::update_active_probe_selection_gpu(uint32_t p_view_count) {
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, active_slot_map_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_positions_buffer));
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_jobs));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, active_free_slot_count_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 15, active_free_slots_buffer));
+		if (p_mode == HDDAGIShader::ACTIVE_SELECT_MODE_CLEANUP) {
+			uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, active_radiance_data));
+		}
 		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, cascades_ubo));
 		return UniformSetCacheRD::get_singleton()->get_cache_vec(gi->hddagi_shader.active_select_shader_version[p_mode], 0, uniforms);
 	};
 
 	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_CLEAR_MAP]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_CLEAR_MAP, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_candidates, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_REBUILD_MAP]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_REBUILD_MAP, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_slots, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
 	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_MARK]);
 	for (uint32_t cascade = 0; cascade < cascades.size(); cascade++) {
 		push_constant.cascade = cascade;
@@ -3620,6 +3650,8 @@ void GI::init(SkyRD *p_sky) {
 		}
 
 		Vector<String> active_select_modes;
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_CLEAR_MAP\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_REBUILD_MAP\n");
 		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_MARK\n");
 		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_COMPACT\n");
 		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_MATCH\n");

@@ -208,7 +208,7 @@ void sdfvoxel_gi_process(int cascade, vec3 cascade_pos, vec3 cam_pos, vec3 cam_n
 			uint slot_x = active_slot & 127u;
 			uint slot_y = active_slot >> 7u;
 			vec2 atlas_size = vec2(textureSize(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), 0));
-			vec2 texel = (vec2(slot_x * 16u, slot_y * 16u) + hddagi_active_equal_area_encode(normalize(cam_specular_normal)) * 16.0 + 0.5) / atlas_size;
+			vec2 texel = (vec2(slot_x * 16u, slot_y * 16u) + hddagi_forward_active_equal_area_encode(normalize(cam_specular_normal)) * 16.0 + 0.5) / atlas_size;
 			active_specular_accum += textureLod(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), texel, 0.0).rgb * weight;
 			active_specular_weight += weight;
 		}
