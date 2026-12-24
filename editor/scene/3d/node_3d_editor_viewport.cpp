@@ -4644,6 +4644,7 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 		case VIEW_DISPLAY_DEBUG_HDDAGI_PROBES:
 		case VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES:
 		case VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_COVERAGE:
+		case VIEW_DISPLAY_DEBUG_HDDAGI_ACTIVE_ATLAS:
 		case VIEW_DISPLAY_DEBUG_GI_BUFFER:
 		case VIEW_DISPLAY_DEBUG_DISABLE_LOD:
 		case VIEW_DISPLAY_DEBUG_CLUSTER_OMNI_LIGHTS:
@@ -4686,6 +4687,7 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				VIEW_DISPLAY_INTERNAL_BUFFER,
 				VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES,
 				VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_COVERAGE,
+				VIEW_DISPLAY_DEBUG_HDDAGI_ACTIVE_ATLAS,
 				VIEW_MAX
 			};
 			static const Viewport::DebugDraw debug_draw_modes[] = {
@@ -4720,6 +4722,7 @@ void Node3DEditorViewport::_menu_option(int p_option) {
 				Viewport::DEBUG_DRAW_INTERNAL_BUFFER,
 				Viewport::DEBUG_DRAW_HDDAGI_SCREEN_PROBES,
 				Viewport::DEBUG_DRAW_HDDAGI_SCREEN_PROBE_COVERAGE,
+				Viewport::DEBUG_DRAW_HDDAGI_ACTIVE_ATLAS,
 			};
 
 			for (int idx = 0; display_options[idx] != VIEW_MAX; idx++) {
@@ -7038,6 +7041,8 @@ Node3DEditorViewport::Node3DEditorViewport(Node3DEditor *p_spatial_editor, int p
 			TTRC("Requires Dynamic GI to be enabled in Environment to have a visible effect."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Probes"), VIEW_DISPLAY_DEBUG_HDDAGI_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Displays the closest HDDAGI cascade: Dense SH on the lower hemisphere and initialized Active radiance on the upper hemisphere. Cyan rings mark Active probes; orange rings mark updates and fade over 8 frames."));
+	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Active Atlas"), VIEW_DISPLAY_DEBUG_HDDAGI_ACTIVE_ATLAS, SupportedRenderingMethods::FORWARD_PLUS,
+			TTRC("Displays the raw Active world-probe radiance atlas. Each 16 by 16 tile is a physical slot, not a world-space grid position. Unallocated slots may retain old colors. Requires Dynamic GI to be enabled."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Screen Probe Irradiance"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBES, SupportedRenderingMethods::FORWARD_PLUS,
 			TTRC("Displays resolved screen-probe diffuse irradiance and screen-probe sample locations."));
 	_add_advanced_debug_draw_mode_item(display_submenu, TTRC("HDDAGI Screen Probe Trace Source"), VIEW_DISPLAY_DEBUG_HDDAGI_SCREEN_PROBE_COVERAGE, SupportedRenderingMethods::FORWARD_PLUS,

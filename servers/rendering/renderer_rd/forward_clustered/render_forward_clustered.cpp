@@ -2807,6 +2807,17 @@ void RenderForwardClustered::_render_buffers_debug_draw(const RenderDataRD *p_re
 
 	RID render_target = rb->get_render_target();
 
+	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_ACTIVE_ATLAS && rb->has_custom_data(RB_SCOPE_HDDAGI)) {
+		Ref<RendererRD::GI::HDDAGI> hddagi = rb->get_custom_data(RB_SCOPE_HDDAGI);
+		if (hddagi->active_radiance_data.is_valid()) {
+			const Size2i rtsize = texture_storage->render_target_get_size(render_target);
+			const int side = MIN(rtsize.x, rtsize.y) * 2 / 3;
+			if (side > 0) {
+				copy_effects->copy_to_fb_rect(hddagi->active_radiance_data, texture_storage->render_target_get_rd_framebuffer(render_target), Rect2i(Vector2i(), Size2i(side, side)), false, false, false, true);
+			}
+		}
+	}
+
 	if (get_debug_draw_mode() == RSE::VIEWPORT_DEBUG_DRAW_SSAO && rb->has_texture(RB_SCOPE_SSAO, RB_FINAL)) {
 		RID final = rb->get_texture_slice(RB_SCOPE_SSAO, RB_FINAL, 0, 0);
 		Size2i rtsize = texture_storage->render_target_get_size(render_target);

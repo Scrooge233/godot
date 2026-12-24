@@ -762,6 +762,10 @@
 			Draws the atlas used by [AreaLight3D] nodes in the upper left quadrant of the [Viewport].
 			[b]Note:[/b] Only supported when using the Forward+ or Mobile rendering method.
 		</constant>
+		<constant name="DEBUG_DRAW_HDDAGI_ACTIVE_ATLAS" value="31" enum="DebugDraw">
+			Draws the raw Active world-probe radiance atlas in the upper-left corner of the viewport. Each 16 by 16 tile represents one physical cache slot, not a world-space grid position. Unallocated slots may retain old colors.
+			[b]Note:[/b] Only supported when using the Forward+ rendering method with HDDAGI enabled.
+		</constant>
 		<constant name="DEFAULT_CANVAS_ITEM_TEXTURE_FILTER_NEAREST" value="0" enum="DefaultCanvasItemTextureFilter">
 			The texture filter reads from the nearest pixel only. This makes the texture look pixelated from up close, and grainy from a distance (due to mipmaps not being sampled).
 		</constant>

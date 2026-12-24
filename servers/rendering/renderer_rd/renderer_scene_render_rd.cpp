@@ -1016,6 +1016,7 @@ bool RendererSceneRenderRD::_debug_draw_can_use_effects(RSE::ViewportDebugDraw p
 		case RSE::VIEWPORT_DEBUG_DRAW_DIRECTIONAL_SHADOW_ATLAS:
 		case RSE::VIEWPORT_DEBUG_DRAW_DECAL_ATLAS:
 		case RSE::VIEWPORT_DEBUG_DRAW_AREA_LIGHT_ATLAS:
+		case RSE::VIEWPORT_DEBUG_DRAW_HDDAGI_ACTIVE_ATLAS:
 		case RSE::VIEWPORT_DEBUG_DRAW_MOTION_VECTORS:
 		// Modes that draws a buffer over viewport needs camera effects because if the buffer is not available it will be equivalent to normal draw mode.
 		case RSE::VIEWPORT_DEBUG_DRAW_NORMAL_BUFFER:
