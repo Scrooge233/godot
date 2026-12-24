@@ -5,6 +5,7 @@
 #VERSION_DEFINES
 
 #include "../oct_inc.glsl"
+#include "hddagi_active_octahedron_inc.glsl"
 #include "hddagi_radiance_inc.glsl"
 #include "hddagi_voxel_metadata_inc.glsl"
 
@@ -126,15 +127,6 @@ layout(set = 1, binding = 1) uniform sampler active_sky_sampler;
 #define ACTIVE_DIRECTIONAL_SIZE 16
 #define DENSE_SH_TEXELS 10
 shared vec3 active_sh_samples[64][9];
-
-vec3 active_octahedron_decode(vec2 f) {
-	f = f * 2.0 - 1.0;
-	vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
-	float t = clamp(-n.z, 0.0, 1.0);
-	n.x += n.x >= 0.0 ? -t : t;
-	n.y += n.y >= 0.0 ? -t : t;
-	return normalize(n);
-}
 
 ivec2 active_direction_bin(uint index, uint slot) {
 	// Reverse Morton order: every group of 16 covers a stratified 4x4 grid.
@@ -277,7 +269,7 @@ void main() {
 	if (initialize && gl_LocalInvocationIndex == 0u) {
 		for (uint direction_index = 0u; direction_index < ACTIVE_DIRECTIONAL_SIZE * ACTIVE_DIRECTIONAL_SIZE; direction_index++) {
 			ivec2 direction_bin = ivec2(direction_index & (ACTIVE_DIRECTIONAL_SIZE - 1u), direction_index >> 4u);
-			vec3 direction = active_octahedron_decode((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
+			vec3 direction = hddagi_active_equal_area_to_direction((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
 			ivec3 dense_probe = hddagi_wrap_probe(params.world_offset + active_position.xyz, params.grid_size / int(params.dense_probe_stride) + ivec3(1));
 			imageStore(active_radiance, atlas_base + direction_bin, vec4(active_dense_sh_radiance(ivec4(dense_probe, active_position.w), direction, params.grid_size / int(params.dense_probe_stride) + ivec3(1)), 0.0));
 			imageStore(active_hit_cache, atlas_base + direction_bin, uvec4(0u));
@@ -287,7 +279,7 @@ void main() {
 	barrier();
 	if (gl_LocalInvocationIndex < params.dense_rays_per_update) {
 		ivec2 direction_bin = active_direction_bin(direction_offset + gl_LocalInvocationIndex, slot);
-		vec3 ray_dir = active_octahedron_decode((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
+		vec3 ray_dir = hddagi_active_equal_area_to_direction((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
 		ray_dir.y *= params.y_mult;
 		ray_dir = normalize(ray_dir);
 		vec3 ray_pos = cascades.data[cascade].offset + vec3(active_position.xyz * int(params.dense_probe_stride)) / cascades.data[cascade].to_cell;
@@ -352,11 +344,9 @@ void main() {
 		float y = ray_dir.y;
 		float z = ray_dir.z;
 		float basis[9] = float[9](0.2820947918, 0.4886025119 * y, 0.4886025119 * z, 0.4886025119 * x, 1.0925484306 * x * y, 1.0925484306 * y * z, 0.3153915653 * (3.0 * z * z - 1.0), 1.0925484306 * x * z, 0.5462742153 * (x * x - y * y));
-		float oct_jacobian = pow(abs(x) + abs(y) + abs(z), 3.0);
 		for (int coefficient = 0; coefficient < 9; coefficient++) {
-			// Update only this direction bin. The octahedral bin's solid angle is
-			// 4 * Jacobian / (N * N), so unvisited bins leave Dense SH unchanged.
-			active_sh_samples[gl_LocalInvocationIndex][coefficient] = (filtered_radiance - previous_radiance.rgb) * basis[coefficient] * (4.0 * oct_jacobian / float(ACTIVE_DIRECTIONAL_SIZE * ACTIVE_DIRECTIONAL_SIZE));
+			// Equal-area octahedral bins all cover 4 * PI / (N * N) steradians.
+			active_sh_samples[gl_LocalInvocationIndex][coefficient] = (filtered_radiance - previous_radiance.rgb) * basis[coefficient] * (4.0 * HDDAGI_ACTIVE_PI / float(ACTIVE_DIRECTIONAL_SIZE * ACTIVE_DIRECTIONAL_SIZE));
 		}
 	}
 	barrier();

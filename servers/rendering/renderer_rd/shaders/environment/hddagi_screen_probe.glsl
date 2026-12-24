@@ -6,6 +6,7 @@
 
 #extension GL_EXT_control_flow_attributes : require
 #extension GL_EXT_samplerless_texture_functions : require
+#include "hddagi_active_octahedron_inc.glsl"
 
 #if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_REPROJECT) || defined(MODE_DIRECTIONAL_ACCUMULATE) || defined(MODE_DIRECTIONAL_TRACE)
 #define MODE_DIRECTIONAL
@@ -1402,7 +1403,7 @@ float directional_world_guide_luminance(ivec2 origin_position, float origin_dept
 		if (active_slot != 0xFFFFFFFFu) {
 			uint slot_x = active_slot & 127u;
 			uint slot_y = active_slot >> 7u;
-			vec2 active_uv = (vec2(slot_x * 16u, slot_y * 16u) + vec3_to_oct(direction) * 16.0 + 0.5) / vec2(textureSize(active_world_radiance, 0));
+			vec2 active_uv = (vec2(slot_x * 16u, slot_y * 16u) + hddagi_active_equal_area_encode(normalize(direction)) * 16.0 + 0.5) / vec2(textureSize(active_world_radiance, 0));
 			vec3 active_radiance = textureLod(sampler2D(active_world_radiance, linear_sampler), active_uv, 0.0).rgb;
 			return dot(directional_clamp_radiance(active_radiance * hddagi.cascades[cascade].exposure_normalization * hddagi.energy), DIRECTIONAL_LUMINANCE);
 		}

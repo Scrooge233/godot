@@ -1,4 +1,28 @@
 // Functions related to GI/HDDAGI for our forward renderer.
+float hddagi_forward_active_sign_not_zero(float value) {
+	return value >= 0.0 ? 1.0 : -1.0;
+}
+
+vec2 hddagi_forward_active_equal_area_encode(vec3 direction) {
+	const float pi = 3.14159265358979323846;
+	float x = abs(direction.x);
+	float z = abs(direction.z);
+	float radius = sqrt(max(0.0, 1.0 - abs(direction.y)));
+	float major = max(x, z);
+	float ratio = major > 0.0 ? min(x, z) / major : 0.0;
+	float phi = atan(ratio) * (2.0 / pi);
+	if (x < z) {
+		phi = 1.0 - phi;
+	}
+	float v = phi * radius;
+	float u = radius - v;
+	if (direction.y < 0.0) {
+		float old_u = u;
+		u = 1.0 - v;
+		v = 1.0 - old_u;
+	}
+	return vec2(0.5 * (hddagi_forward_active_sign_not_zero(direction.x) * u + 1.0), 0.5 * (hddagi_forward_active_sign_not_zero(direction.z) * v + 1.0));
+}
 
 //standard voxel cone trace
 vec4 voxel_cone_trace(texture3D probe, vec3 cell_size, vec3 pos, vec3 direction, float tan_half_angle, float max_distance, float p_bias) {
@@ -184,7 +208,7 @@ void sdfvoxel_gi_process(int cascade, vec3 cascade_pos, vec3 cam_pos, vec3 cam_n
 			uint slot_x = active_slot & 127u;
 			uint slot_y = active_slot >> 7u;
 			vec2 atlas_size = vec2(textureSize(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), 0));
-			vec2 texel = (vec2(slot_x * 16u, slot_y * 16u) + vec3_to_oct(normalize(cam_specular_normal)) * 16.0 + 0.5) / atlas_size;
+			vec2 texel = (vec2(slot_x * 16u, slot_y * 16u) + hddagi_active_equal_area_encode(normalize(cam_specular_normal)) * 16.0 + 0.5) / atlas_size;
 			active_specular_accum += textureLod(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), texel, 0.0).rgb * weight;
 			active_specular_weight += weight;
 		}

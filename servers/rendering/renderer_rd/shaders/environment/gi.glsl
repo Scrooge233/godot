@@ -10,6 +10,7 @@
 
 #include "hddagi_radiance_inc.glsl"
 #include "hddagi_voxel_metadata_inc.glsl"
+#include "hddagi_active_octahedron_inc.glsl"
 #include "../voxel_gi_buffer_inc.glsl"
 
 #define square(m) ((m) * (m))
@@ -428,7 +429,7 @@ void sdfvoxel_gi_process(int cascade, vec3 cascade_pos, vec3 cam_pos, vec3 cam_n
 		vec3 dense_position = posf / float(dense_stride);
 		ivec3 dense_base = ivec3(floor(dense_position));
 		vec3 dense_fraction = fract(dense_position);
-		vec2 specular_oct = octahedron_encode(normalize(cam_specular_normal));
+		vec2 specular_oct = hddagi_active_equal_area_encode(normalize(cam_specular_normal));
 		vec2 active_atlas_size = vec2(textureSize(sampler2D(active_world_radiance, linear_sampler), 0));
 		for (int corner_index = 0; corner_index < 8; corner_index++) {
 			ivec3 corner = (ivec3(corner_index) >> ivec3(0, 1, 2)) & 1;

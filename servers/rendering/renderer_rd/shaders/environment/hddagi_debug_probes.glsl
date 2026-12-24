@@ -4,6 +4,8 @@
 
 #VERSION_DEFINES
 
+#include "hddagi_active_octahedron_inc.glsl"
+
 #if defined(USE_MULTIVIEW) && defined(has_VK_KHR_multiview)
 #extension GL_EXT_multiview : enable
 #define ViewIndex gl_ViewIndex
@@ -161,7 +163,7 @@ void main() {
 	uvec4 state = slot != 0xFFFFFFFFu ? active_slot_states.data[slot] : uvec4(0u);
 	if ((state.w & 1u) != 0u && n.y >= 0.0) {
 		ivec2 atlas_base = ivec2((slot & 127u) * 16u, (slot >> 7u) * 16u);
-		vec2 texel = vec2(atlas_base) + clamp(vec3_to_oct(n) * 16.0, vec2(0.5), vec2(15.5));
+		vec2 texel = vec2(atlas_base) + clamp(hddagi_active_equal_area_encode(n) * 16.0, vec2(0.5), vec2(15.5));
 		color = textureLod(sampler2D(active_radiance, linear_sampler), texel / vec2(textureSize(sampler2D(active_radiance, linear_sampler), 0)), 0.0).rgb;
 	}
 	if ((state.w & 1u) != 0u && abs(n.y) < 0.16) {

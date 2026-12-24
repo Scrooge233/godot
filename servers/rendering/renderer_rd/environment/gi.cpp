@@ -382,7 +382,7 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 	probe_frame = RSG::rasterizer->get_frame_number();
 	probe_history_ema = int(GLOBAL_GET("rendering/global_illumination/hddagi/world_probe_history_mode")) == 1;
 	dense_probe_stride = 4;
-	dense_rays_per_update = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update")), 1u, 4u);
+	dense_rays_per_update = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update")), 1u, 32u);
 	dense_updates_per_cascade = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_updates_per_cascade")), 1u, 1024u);
 	dense_history_max_weight = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_history_max_weight")), 1u, 256u);
 	active_rays_per_update = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_active_rays_per_update")), 1u, 64u);

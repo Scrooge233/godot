@@ -3860,7 +3860,7 @@ void RenderingServer::init() {
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_specular_reflections", false);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter", true);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_updates_per_cascade", PROPERTY_HINT_RANGE, "1,1024,1"), 64);
-	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update", PROPERTY_HINT_RANGE, "1,4,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update", PROPERTY_HINT_RANGE, "1,32,1"), 4);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_active_rays_per_update", PROPERTY_HINT_RANGE, "1,64,1"), 16);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_active_updates_per_cascade", PROPERTY_HINT_RANGE, "1,1024,1"), 64);
 	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_history_max_weight", PROPERTY_HINT_RANGE, "1,256,1"), 16);
