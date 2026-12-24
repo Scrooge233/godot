@@ -1046,7 +1046,7 @@ void Fog::volumetric_fog_update(const VolumetricFogSettings &p_settings, const P
 				RD::Uniform u;
 				u.uniform_type = RD::UNIFORM_TYPE_TEXTURE;
 				u.binding = 1;
-				u.append_id(p_settings.hddagi->lightprobe_ambient_tex);
+				u.append_id(p_settings.hddagi->dense_sh_data);
 				uniforms.push_back(u);
 			}
 

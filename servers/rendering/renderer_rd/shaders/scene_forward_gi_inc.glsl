@@ -137,60 +137,60 @@ ivec2 probe_to_tex(ivec3 local_probe, int p_cascade) {
 	return cell.xy + ivec2(0, cell.z * int(hddagi.probe_axis_size.y));
 }
 
+vec3 hddagi_dense_sh_eval(ivec3 dense_probe, int cascade, vec3 direction, bool cosine_convolved) {
+	ivec3 dense_axis = hddagi.grid_size / 4 + ivec3(1);
+	ivec3 world_probe = hddagi.cascades[cascade].region_world_offset * 2 + dense_probe;
+	ivec3 wrapped = abs(world_probe) % dense_axis;
+	wrapped = mix(wrapped, (dense_axis - wrapped) % dense_axis, lessThan(world_probe, ivec3(0)));
+	ivec2 tile = ivec2(wrapped.x * 10, wrapped.y + wrapped.z * dense_axis.y);
+	vec3 n = normalize(direction);
+	float x = n.x;
+	float y = n.y;
+	float z = n.z;
+	float basis[9] = float[9](0.2820947918, 0.4886025119 * y, 0.4886025119 * z, 0.4886025119 * x, 1.0925484306 * x * y, 1.0925484306 * y * z, 0.3153915653 * (3.0 * z * z - 1.0), 1.0925484306 * x * z, 0.5462742153 * (x * x - y * y));
+	vec3 result = vec3(0.0);
+	for (int coefficient = 0; coefficient < 9; coefficient++) {
+		float convolution = cosine_convolved ? (coefficient == 0 ? 1.0 : (coefficient < 4 ? 2.0 / 3.0 : 0.25)) : 1.0;
+		result += texelFetch(sampler2DArray(hddagi_dense_sh, SAMPLER_LINEAR_CLAMP), ivec3(tile + ivec2(coefficient, 0), cascade), 0).rgb * basis[coefficient] * convolution;
+	}
+	return max(result, vec3(0.0));
+}
+
 void sdfvoxel_gi_process(int cascade, vec3 cascade_pos, vec3 cam_pos, vec3 cam_normal, vec3 cam_specular_normal, float roughness, out vec3 diffuse_light, out vec3 specular_light) {
 	vec3 posf = cascade_pos + cam_normal;
-	ivec3 posi = ivec3(posf);
-	ivec3 base_probe = posi / PROBE_CELLS;
+	ivec3 dense_axis = hddagi.grid_size / 4 + ivec3(1);
+	vec3 dense_position = posf / 4.0;
+	ivec3 dense_base = ivec3(floor(dense_position));
+	vec3 dense_fraction = fract(dense_position);
 	vec3 diffuse_accum = vec3(0.0);
 	vec3 specular_accum = vec3(0.0);
+	vec3 active_specular_accum = vec3(0.0);
 	float weight_accum = 0.0;
-	ivec3 occ_pos = posi;
-	vec3 pos_fract = posf - vec3(posi);
-	occ_pos = (occ_pos + hddagi.cascades[cascade].region_world_offset * PROBE_CELLS) & (hddagi.grid_size - 1);
-	occ_pos.y += (hddagi.grid_size.y + 2) * cascade;
-	occ_pos += ivec3(1);
-	ivec3 occ_total_size = hddagi.grid_size + ivec3(2);
-	occ_total_size.y *= hddagi.max_cascades;
-	vec3 occ_posf = (vec3(occ_pos) + pos_fract) / vec3(occ_total_size);
-	vec4 occ_0 = texture(sampler3D(hddagi_occlusion[0], SAMPLER_LINEAR_CLAMP), occ_posf.yxz);
-	vec4 occ_1 = texture(sampler3D(hddagi_occlusion[1], SAMPLER_LINEAR_CLAMP), occ_posf.yxz);
-	float occ_weights[8] = float[](occ_0.x, occ_0.y, occ_0.z, occ_0.w, occ_1.x, occ_1.y, occ_1.z, occ_1.w);
-	vec2 light_probe_tex_to_uv = 1.0 / vec2((LIGHTPROBE_OCT_SIZE + 2) * hddagi.probe_axis_size.x, (LIGHTPROBE_OCT_SIZE + 2) * hddagi.probe_axis_size.y * hddagi.probe_axis_size.z);
-	vec2 light_uv = octahedron_encode(vec3(cam_normal)) * float(LIGHTPROBE_OCT_SIZE);
-	vec2 light_uv_spec = octahedron_encode(vec3(cam_specular_normal)) * float(LIGHTPROBE_OCT_SIZE);
+	float active_specular_weight = 0.0;
 	for (int i = 0; i < 8; i++) {
-		ivec3 probe = base_probe + ((ivec3(i) >> ivec3(0, 1, 2)) & ivec3(1, 1, 1));
-		vec3 probe_pos = vec3(probe * PROBE_CELLS);
-		vec3 probe_to_pos = posf - probe_pos;
-		float weight = 1.0;
-		ivec3 probe_occ = (hddagi.cascades[cascade].region_world_offset + probe) & ivec3(1);
-		uint weight_index = 0;
-		if (probe_occ.x != 0) {
-			weight_index |= 1;
-		}
-		if (probe_occ.y != 0) {
-			weight_index |= 2;
-		}
-		if (probe_occ.z != 0) {
-			weight_index |= 4;
-		}
-		weight *= occ_weights[weight_index];
-		vec3 trilinear = vec3(1.0) - abs(probe_to_pos / float(PROBE_CELLS));
-		weight *= trilinear.x * trilinear.y * trilinear.z;
-		ivec2 tex_pos = probe_to_tex(probe, cascade);
-		vec2 base_tex_uv = vec2(ivec2(tex_pos * (LIGHTPROBE_OCT_SIZE + 2) + ivec2(1)));
-		vec2 tex_uv = (base_tex_uv + light_uv) * light_probe_tex_to_uv;
-		vec3 probe_light = texture(sampler2DArray(hddagi_lightprobe_diffuse, SAMPLER_LINEAR_CLAMP), vec3(tex_uv, float(cascade))).rgb;
-		diffuse_accum += probe_light * weight;
-		tex_uv = (base_tex_uv + light_uv_spec) * light_probe_tex_to_uv;
-		vec3 probe_ref_light = roughness < 0.99 ? texture(sampler2DArray(hddagi_lightprobe_specular, SAMPLER_LINEAR_CLAMP), vec3(tex_uv, float(cascade))).rgb : vec3(0.0);
-		vec3 probe_ref_full_light = roughness > ROUGHNESS_TO_REFLECTION_TRESHOOLD ? texture(sampler2DArray(hddagi_lightprobe_diffuse, SAMPLER_LINEAR_CLAMP), vec3(tex_uv, float(cascade))).rgb : vec3(0.0);
-		probe_ref_light = mix(probe_ref_light, probe_ref_full_light, smoothstep(ROUGHNESS_TO_REFLECTION_TRESHOOLD, 1.0, roughness));
-		specular_accum += probe_ref_light * weight;
+		ivec3 corner = (ivec3(i) >> ivec3(0, 1, 2)) & 1;
+		float weight = (corner.x == 0 ? 1.0 - dense_fraction.x : dense_fraction.x) *
+				(corner.y == 0 ? 1.0 - dense_fraction.y : dense_fraction.y) *
+				(corner.z == 0 ? 1.0 - dense_fraction.z : dense_fraction.z);
+		ivec3 dense_probe = clamp(dense_base + corner, ivec3(0), dense_axis - 1);
+		vec3 dense_diffuse = hddagi_dense_sh_eval(dense_probe, cascade, cam_normal, true);
+		vec3 dense_specular = hddagi_dense_sh_eval(dense_probe, cascade, cam_specular_normal, false);
+		diffuse_accum += dense_diffuse * weight;
+		specular_accum += dense_specular * weight;
 		weight_accum += weight;
+		uint dense_count = uint(dense_axis.x * dense_axis.y * dense_axis.z);
+		uint active_slot = hddagi_active_slot_map.data[uint(cascade) * dense_count + uint(dense_probe.x + dense_axis.x * (dense_probe.y + dense_axis.y * dense_probe.z))];
+		if (active_slot != 0xFFFFFFFFu) {
+			uint slot_x = active_slot & 127u;
+			uint slot_y = active_slot >> 7u;
+			vec2 atlas_size = vec2(textureSize(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), 0));
+			vec2 texel = (vec2(slot_x * 16u, slot_y * 16u) + vec3_to_oct(normalize(cam_specular_normal)) * 16.0 + 0.5) / atlas_size;
+			active_specular_accum += textureLod(sampler2D(hddagi_active_radiance, SAMPLER_LINEAR_CLAMP), texel, 0.0).rgb * weight;
+			active_specular_weight += weight;
+		}
 	}
 	diffuse_light = diffuse_accum / max(weight_accum, 1e-6);
-	specular_light = specular_accum / max(weight_accum, 1e-6);
+	specular_light = (active_specular_weight > 1e-5 ? active_specular_accum / active_specular_weight : specular_accum / max(weight_accum, 1e-6));
 }
 
 void hddagi_process(vec3 vertex, vec3 normal, vec3 reflection, float roughness, out vec4 ambient_light, out vec4 reflection_light) {

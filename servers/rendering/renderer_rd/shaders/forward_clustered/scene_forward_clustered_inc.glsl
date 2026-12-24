@@ -466,9 +466,13 @@ layout(set = 1, binding = 29) uniform texture2D reflection_buffer;
 layout(set = 1, binding = 40) uniform texture2D ambient_reflection_blend_buffer;
 #define multiviewSampler sampler2D
 #endif
-layout(set = 1, binding = 30) uniform texture2DArray hddagi_lightprobe_specular;
-layout(set = 1, binding = 31) uniform texture2DArray hddagi_lightprobe_diffuse;
+layout(set = 1, binding = 30) uniform texture2DArray hddagi_dense_sh;
+layout(set = 1, binding = 31) uniform texture2D hddagi_active_radiance;
 layout(set = 1, binding = 32) uniform texture3D hddagi_occlusion[2];
+layout(set = 1, binding = 41, std430) readonly buffer HddagiActiveSlotMap {
+	uint data[];
+}
+hddagi_active_slot_map;
 
 struct VoxelGIData {
 	mat4 xform; // 64 - 64

@@ -137,7 +137,7 @@ layout(set = 1, binding = 0, std140) uniform HDDAGI {
 }
 hddagi;
 
-layout(set = 1, binding = 1) uniform texture2DArray hddagi_ambient_texture;
+layout(set = 1, binding = 1) uniform texture2DArray hddagi_dense_sh;
 layout(set = 1, binding = 2) uniform texture3D hddagi_occlusion[2];
 
 #endif //HDDAGI
@@ -752,63 +752,35 @@ void main() {
 			}
 
 			if (cascade < HDDAGI_MAX_CASCADES) {
-				ivec3 occ_pos = ivec3(cascade_pos); // faster and numerically safer to do this computation as ints
-				vec3 pos_fract = cascade_pos - vec3(occ_pos);
-				occ_pos = (occ_pos + hddagi.cascades[cascade].region_world_offset * PROBE_CELLS) & (hddagi.grid_size - ivec3(1));
-				occ_pos.y += (hddagi.grid_size.y + 2) * cascade;
-				occ_pos += ivec3(1);
-				ivec3 occ_total_size = hddagi.grid_size + ivec3(2);
-				occ_total_size.y *= hddagi.max_cascades;
-				vec3 occ_posf = (vec3(occ_pos) + pos_fract) / vec3(occ_total_size);
-
-				vec4 occ_0 = texture(sampler3D(hddagi_occlusion[0], linear_sampler), occ_posf.yxz);
-				vec4 occ_1 = texture(sampler3D(hddagi_occlusion[1], linear_sampler), occ_posf.yxz);
-
-				float occ_weights[8] = float[](occ_0.x, occ_0.y, occ_0.z, occ_0.w, occ_1.x, occ_1.y, occ_1.z, occ_1.w);
-
-				ivec3 base_probe = ivec3(cascade_pos) / PROBE_CELLS;
-
-				vec4 ambient_accum = vec4(0.0);
-
+				const int dense_stride = 4;
+				ivec3 dense_axis = hddagi.grid_size / dense_stride + ivec3(1);
+				vec3 dense_position = cascade_pos / float(dense_stride);
+				ivec3 dense_base = ivec3(floor(dense_position));
+				vec3 dense_fraction = fract(dense_position);
+				vec3 ambient_accum = vec3(0.0);
+				float ambient_weight = 0.0;
 				for (int i = 0; i < 8; i++) {
-					ivec3 probe = base_probe + ((ivec3(i) >> ivec3(0, 1, 2)) & ivec3(1, 1, 1));
-
-					vec3 probe_pos = vec3(probe * PROBE_CELLS);
-					vec3 probe_to_pos = cascade_pos - probe_pos;
-
-					float weight = 1.0;
-
-					ivec3 probe_occ = (hddagi.cascades[cascade].region_world_offset + probe) & ivec3(1);
-
-					uint weight_index = 0;
-					if (probe_occ.x != 0) {
-						weight_index |= 1;
+					ivec3 corner = (ivec3(i) >> ivec3(0, 1, 2)) & 1;
+					float weight = (corner.x == 0 ? 1.0 - dense_fraction.x : dense_fraction.x) *
+							(corner.y == 0 ? 1.0 - dense_fraction.y : dense_fraction.y) *
+							(corner.z == 0 ? 1.0 - dense_fraction.z : dense_fraction.z);
+					ivec3 world_probe = dense_base + corner + hddagi.cascades[cascade].region_world_offset * 2;
+					ivec3 wrapped = abs(world_probe) % dense_axis;
+					wrapped = mix(wrapped, (dense_axis - wrapped) % dense_axis, lessThan(world_probe, ivec3(0)));
+					ivec2 tile = ivec2(wrapped.x * 10, wrapped.y + wrapped.z * dense_axis.y);
+					float history_weight = texelFetch(sampler2DArray(hddagi_dense_sh, linear_sampler), ivec3(tile + ivec2(9, 0), cascade), 0).x;
+					if (history_weight <= 0.0) {
+						continue;
 					}
-					if (probe_occ.y != 0) {
-						weight_index |= 2;
-					}
-					if (probe_occ.z != 0) {
-						weight_index |= 4;
-					}
-
-					weight *= max(0.01, occ_weights[weight_index]);
-
-					vec3 trilinear = vec3(1.0) - abs(probe_to_pos / float(PROBE_CELLS));
-
-					weight *= trilinear.x * trilinear.y * trilinear.z;
-
-					ivec2 tex_pos = probe_to_tex(probe, cascade);
-
-					vec3 probe_light = texelFetch(sampler2DArray(hddagi_ambient_texture, linear_sampler), ivec3(tex_pos, cascade), 0).rgb;
-					ambient_accum.rgb += probe_light * weight;
-					ambient_accum.a += weight;
+					ambient_accum += texelFetch(sampler2DArray(hddagi_dense_sh, linear_sampler), ivec3(tile, cascade), 0).rgb * 0.2820947918 * weight;
+					ambient_weight += weight;
 				}
 
-				if (ambient_accum.a > 0) {
-					ambient_accum.rgb /= ambient_accum.a;
+				if (ambient_weight > 0.0) {
+					ambient_accum /= ambient_weight;
 				}
 
-				ambient_total = ambient_accum.rgb * hddagi.cascades[cascade].exposure_normalization;
+				ambient_total = ambient_accum * hddagi.cascades[cascade].exposure_normalization;
 			}
 
 			total_light += ambient_total * params.gi_inject;
