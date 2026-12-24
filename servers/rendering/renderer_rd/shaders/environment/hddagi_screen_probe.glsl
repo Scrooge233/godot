@@ -271,7 +271,6 @@ layout(rg16f, set = 0, binding = 28) uniform restrict image2D receiver_luminance
 layout(rgba32ui, set = 0, binding = 29) uniform restrict writeonly uimage2D receiver_geometry;
 #endif
 #if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_TRACE_IMPORTANCE)
-layout(set = 0, binding = 27) uniform texture2DArray directional_world_radiance;
 #endif
 
 #if defined(MODE_DIRECTIONAL_RAYS) || defined(MODE_SPECULAR_TRACE)
@@ -1366,6 +1365,13 @@ void directional_update_lighting_response(ivec2 probe_position, ivec2 direction_
 
 #if defined(MODE_DIRECTIONAL_GUIDE) || defined(MODE_DIRECTIONAL_TRACE_IMPORTANCE)
 
+layout(set = 0, binding = 33) uniform texture2D active_world_radiance;
+layout(set = 0, binding = 34, std430) readonly buffer ActiveSlotMap {
+	uint data[];
+}
+active_slot_map;
+layout(set = 0, binding = 35) uniform texture2DArray dense_sh_radiance;
+
 const uint DIRECTIONAL_HISTORY_RAY_COUNT = 32u;
 const uint DIRECTIONAL_GUIDE_HISTORY_AGE = 4u;
 shared vec2 directional_importance_guide[SCREEN_PROBE_DIRECTIONAL_SAMPLE_COUNT];
@@ -1389,12 +1395,29 @@ float directional_world_guide_luminance(ivec2 origin_position, float origin_dept
 			continue;
 		}
 		ivec3 probe = clamp(ivec3(floor(cell / float(HDDAGI_REGION_SIZE) + normal_grid * 0.5 + 0.5)), ivec3(0), hddagi.probe_axis_size - 1);
-		ivec3 world_probe = probe + hddagi.cascades[cascade].region_world_offset;
-		ivec3 wrapped = hddagi_wrap_probe(world_probe, hddagi.probe_axis_size);
-		ivec2 tile = wrapped.xy + ivec2(0, wrapped.z * hddagi.probe_axis_size.y);
-		vec2 texel = vec2(tile * (LIGHTPROBE_OCT_SIZE + 2) + 1) + vec3_to_oct(direction) * float(LIGHTPROBE_OCT_SIZE);
-		vec2 atlas_size = vec2(textureSize(sampler2DArray(directional_world_radiance, linear_sampler), 0).xy);
-		vec3 radiance = textureLod(sampler2DArray(directional_world_radiance, linear_sampler), vec3(texel / atlas_size, float(cascade)), 0.0).rgb;
+		ivec3 dense_axis = hddagi.grid_size / 4 + ivec3(1);
+		ivec3 dense_probe = clamp(ivec3(floor(cell / 4.0)), ivec3(0), dense_axis - 1);
+		uint dense_count = uint(dense_axis.x * dense_axis.y * dense_axis.z);
+		uint active_slot = active_slot_map.data[uint(cascade) * dense_count + uint(dense_probe.x + dense_axis.x * (dense_probe.y + dense_axis.y * dense_probe.z))];
+		if (active_slot != 0xFFFFFFFFu) {
+			uint slot_x = active_slot & 127u;
+			uint slot_y = active_slot >> 7u;
+			vec2 active_uv = (vec2(slot_x * 16u, slot_y * 16u) + vec3_to_oct(direction) * 16.0 + 0.5) / vec2(textureSize(active_world_radiance, 0));
+			vec3 active_radiance = textureLod(sampler2D(active_world_radiance, linear_sampler), active_uv, 0.0).rgb;
+			return dot(directional_clamp_radiance(active_radiance * hddagi.cascades[cascade].exposure_normalization * hddagi.energy), DIRECTIONAL_LUMINANCE);
+		}
+		ivec3 dense_world_probe = dense_probe + hddagi.cascades[cascade].region_world_offset * 2;
+		ivec3 dense_wrapped = hddagi_wrap_probe(dense_world_probe, dense_axis);
+		ivec2 dense_tile = ivec2(dense_wrapped.x * 10, dense_wrapped.y + dense_wrapped.z * dense_axis.y);
+		vec3 n = normalize(direction);
+		float x = n.x;
+		float y = n.y;
+		float z = n.z;
+		float basis[9] = float[9](0.2820947918, 0.4886025119 * y, 0.4886025119 * z, 0.4886025119 * x, 1.0925484306 * x * y, 1.0925484306 * y * z, 0.3153915653 * (3.0 * z * z - 1.0), 1.0925484306 * x * z, 0.5462742153 * (x * x - y * y));
+		vec3 radiance = vec3(0.0);
+		for (int coefficient = 0; coefficient < 9; coefficient++) {
+			radiance += texelFetch(sampler2DArray(dense_sh_radiance, linear_sampler), ivec3(dense_tile + ivec2(coefficient, 0), cascade), 0).rgb * basis[coefficient];
+		}
 		return dot(directional_clamp_radiance(radiance * hddagi.cascades[cascade].exposure_normalization * hddagi.energy), DIRECTIONAL_LUMINANCE);
 	}
 	return 0.0;

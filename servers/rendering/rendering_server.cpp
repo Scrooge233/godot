@@ -3858,6 +3858,12 @@ void RenderingServer::init() {
 	GLOBAL_DEF(PropertyInfo(Variant::FLOAT, "rendering/global_illumination/hddagi/screen_probe_short_range_ao_intensity", PROPERTY_HINT_RANGE, "0,1,0.01"), 0.6f);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_specular_reflections", false);
 	GLOBAL_DEF("rendering/global_illumination/hddagi/screen_probe_uniform_placement_jitter", true);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_updates_per_cascade", PROPERTY_HINT_RANGE, "1,1024,1"), 64);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update", PROPERTY_HINT_RANGE, "1,4,1"), 4);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_active_rays_per_update", PROPERTY_HINT_RANGE, "1,64,1"), 16);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_active_updates_per_cascade", PROPERTY_HINT_RANGE, "1,1024,1"), 64);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_dense_history_max_weight", PROPERTY_HINT_RANGE, "1,256,1"), 16);
+	GLOBAL_DEF(PropertyInfo(Variant::INT, "rendering/global_illumination/hddagi/world_probe_active_history_max_weight", PROPERTY_HINT_RANGE, "1,32,1"), 4);
 #ifndef DISABLE_DEPRECATED
 	GLOBAL_DEF_INTERNAL("rendering/global_illumination/sdfgi/probe_ray_count", 1);
 	GLOBAL_DEF_INTERNAL("rendering/global_illumination/sdfgi/frames_to_converge", 5);

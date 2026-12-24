@@ -381,6 +381,13 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 	frames_to_converge = p_requested_history_size;
 	probe_frame = RSG::rasterizer->get_frame_number();
 	probe_history_ema = int(GLOBAL_GET("rendering/global_illumination/hddagi/world_probe_history_mode")) == 1;
+	dense_probe_stride = 4;
+	dense_rays_per_update = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_rays_per_update")), 1u, 4u);
+	dense_updates_per_cascade = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_updates_per_cascade")), 1u, 1024u);
+	dense_history_max_weight = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_dense_history_max_weight")), 1u, 256u);
+	active_rays_per_update = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_active_rays_per_update")), 1u, 64u);
+	active_updates_per_cascade = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_active_updates_per_cascade")), 1u, 1024u);
+	active_history_max_weight = CLAMP(uint32_t(GLOBAL_GET_CACHED(int, "rendering/global_illumination/hddagi/world_probe_active_history_max_weight")), 1u, 32u);
 	cascades.resize(num_cascades);
 
 	solid_cell_ratio = gi->hddagi_solid_cell_ratio;
@@ -454,93 +461,77 @@ void GI::HDDAGI::create(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 
 	cascades_ubo = RD::get_singleton()->uniform_buffer_create(sizeof(CascadeBuffer));
 
-	// lightprobes
-	Vector3i PROBE_DIVISOR = cascade_size / REGION_CELLS;
+	Vector3i probe_divisor = cascade_size / REGION_CELLS;
+	RD::TextureFormat tf_camera_visibility;
+	tf_camera_visibility.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+	tf_camera_visibility.format = RD::DATA_FORMAT_R8_UNORM;
+	tf_camera_visibility.width = probe_divisor.x + 1;
+	tf_camera_visibility.height = (probe_divisor.y + 1) * (probe_divisor.z + 1);
+	tf_camera_visibility.depth = 1;
+	tf_camera_visibility.array_layers = cascades.size();
+	tf_camera_visibility.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT;
+	lightprobe_camera_visibility_map = create_clear_texture(tf_camera_visibility, String("HDDAGI Camera Visibility Map"));
+	for (uint32_t i = 0; i < cascades.size(); i++) {
+		for (int j = 0; j < 4; j++) {
+			lightprobe_camera_buffers.push_back(RD::get_singleton()->uniform_buffer_create(sizeof(HDDAGIShader::IntegrateCameraUBO)));
+		}
+	}
 
 	{
-		RD::TextureFormat tf_lightprobes;
-		tf_lightprobes.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
-		tf_lightprobes.format = RD::DATA_FORMAT_R32_UINT;
-		tf_lightprobes.width = (PROBE_DIVISOR.x + 1) * (LIGHTPROBE_OCT_SIZE + 2); // Include an extra probe outside the box for interpolation.
-		tf_lightprobes.height = (PROBE_DIVISOR.y + 1) * (PROBE_DIVISOR.z + 1) * (LIGHTPROBE_OCT_SIZE + 2); // OctSize +2 because it needs a border to interpolate properly
-		tf_lightprobes.depth = 1;
-		tf_lightprobes.array_layers = cascades.size();
-		tf_lightprobes.usage_bits = RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-		tf_lightprobes.shareable_formats.push_back(RD::DATA_FORMAT_R32_UINT);
-		tf_lightprobes.shareable_formats.push_back(RD::DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32);
+		Vector3i dense_probe_divisor = cascade_size / int(dense_probe_stride);
+		RD::TextureFormat tf_dense_sh;
+		tf_dense_sh.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
+		tf_dense_sh.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		tf_dense_sh.width = (dense_probe_divisor.x + 1) * DENSE_SH_TEXELS;
+		tf_dense_sh.height = (dense_probe_divisor.y + 1) * (dense_probe_divisor.z + 1);
+		tf_dense_sh.depth = 1;
+		tf_dense_sh.array_layers = cascades.size();
+		tf_dense_sh.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		dense_sh_data = create_clear_texture(tf_dense_sh, String("HDDAGI Dense SH2"));
+	}
 
-		lightprobe_specular_data = create_clear_texture(tf_lightprobes, String("HDDAGI Lighprobe Specular"));
-		lightprobe_diffuse_data = create_clear_texture(tf_lightprobes, String("HDDAGI Lighprobe Diffuse"));
-		lightprobe_diffuse_filter_data = create_clear_texture(tf_lightprobes, String("HDDAGI Lighprobe Diffuse Filtered"));
+	{
+		RD::TextureFormat tf_active;
+		tf_active.texture_type = RD::TEXTURE_TYPE_2D;
+		tf_active.width = ACTIVE_PROBE_ATLAS_AXIS * ACTIVE_PROBE_DIRECTIONAL_SIZE;
+		tf_active.height = ACTIVE_PROBE_ATLAS_AXIS * ACTIVE_PROBE_DIRECTIONAL_SIZE;
+		tf_active.depth = 1;
+		tf_active.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
+		tf_active.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_SAMPLING_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
+		active_radiance_data = create_clear_texture(tf_active, String("HDDAGI Active WP Radiance"));
+		tf_active.format = RD::DATA_FORMAT_R32_UINT;
+		active_hit_cache_data = create_clear_texture(tf_active, String("HDDAGI Active WP Hit Cache"));
+		tf_active.format = RD::DATA_FORMAT_R16_UINT;
+		active_hit_version_data = create_clear_texture(tf_active, String("HDDAGI Active WP Hit Version"));
 
-		RD::TextureView tv;
-		tv.format_override = RD::DATA_FORMAT_E5B9G9R9_UFLOAT_PACK32;
-		lightprobe_diffuse_tex = RD::get_singleton()->texture_create_shared(tv, lightprobe_diffuse_data);
-		lightprobe_diffuse_filter_tex = RD::get_singleton()->texture_create_shared(tv, lightprobe_diffuse_filter_data);
-		lightprobe_specular_tex = RD::get_singleton()->texture_create_shared(tv, lightprobe_specular_data);
-
-		RD::TextureFormat tf_cache_data = tf_lightprobes;
-		tf_cache_data.format = RD::DATA_FORMAT_R32_UINT;
-		tf_cache_data.width = (PROBE_DIVISOR.x + 1) * LIGHTPROBE_OCT_SIZE;
-		tf_cache_data.height = (PROBE_DIVISOR.y + 1) * (PROBE_DIVISOR.z + 1) * LIGHTPROBE_OCT_SIZE;
-		tf_cache_data.array_layers *= frames_to_converge;
-		tf_cache_data.shareable_formats.clear();
-		lightprobe_hit_cache_data = create_clear_texture(tf_cache_data, String("HDDAGI Lighprobe Hit Cache"));
-
-		tf_cache_data.format = RD::DATA_FORMAT_R16_UINT;
-		lightprobe_hit_cache_version_data = create_clear_texture(tf_cache_data, String("HDDAGI Lighprobe Hit Cache Version"));
-
-		{
-			tf_cache_data.format = RD::DATA_FORMAT_R32_UINT;
-			if (probe_history_ema) {
-				tf_cache_data.array_layers = cascades.size();
-			}
-
-			lightprobe_moving_average_history = create_clear_texture(tf_cache_data, String("HDDAGI Lighprobe Moving Average History"));
-
-			RD::TextureFormat tf_moving_average = tf_cache_data;
-			tf_moving_average.width *= 3; // no RGB32 UI so..
-			tf_moving_average.array_layers = cascades.size(); // Return to just cascades, no history.
-			if (probe_history_ema) {
-				tf_moving_average.width = 1;
-				tf_moving_average.height = 1;
-			}
-			lightprobe_moving_average = create_clear_texture(tf_moving_average, String("HDDAGI Lighprobe Moving Average"));
+		Vector3i dense_probe_axis = cascade_size / int(dense_probe_stride) + Vector3i(1, 1, 1);
+		uint32_t dense_probe_count = uint32_t(dense_probe_axis.x * dense_probe_axis.y * dense_probe_axis.z);
+		uint32_t active_select_candidate_count = dense_probe_count * cascades.size();
+		active_slot_map.resize(dense_probe_count * cascades.size());
+		active_slot_map.fill(0xFFFFFFFFu);
+		active_slot_map_buffer = RD::get_singleton()->storage_buffer_create(active_slot_map.size() * sizeof(uint32_t), active_slot_map.to_byte_array());
+		active_positions_buffer = RD::get_singleton()->storage_buffer_create(ACTIVE_PROBE_CAPACITY * sizeof(uint32_t) * 4);
+		Vector<uint32_t> active_select_keys;
+		active_select_keys.resize(ACTIVE_PROBE_CAPACITY * 4);
+		active_select_keys.fill(0xFFFFFFFFu);
+		active_select_keys_buffer = RD::get_singleton()->storage_buffer_create(active_select_keys.size() * sizeof(uint32_t), active_select_keys.to_byte_array());
+		active_select_states_buffer = RD::get_singleton()->storage_buffer_create(ACTIVE_PROBE_CAPACITY * sizeof(uint32_t) * 4);
+		active_select_flags_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
+		active_select_candidates_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
+		active_select_candidate_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t));
+		active_select_new_candidates_buffer = RD::get_singleton()->storage_buffer_create(active_select_candidate_count * sizeof(uint32_t));
+		active_select_new_count_buffer = RD::get_singleton()->storage_buffer_create(sizeof(uint32_t));
+		active_slots.resize(ACTIVE_PROBE_CAPACITY);
+		active_valid_slot_indices.resize(ACTIVE_PROBE_CAPACITY);
+		active_valid_slot_indices.fill(0xFFFFFFFFu);
+		active_free_slots.resize(ACTIVE_PROBE_CAPACITY);
+		for (uint32_t slot = 0; slot < ACTIVE_PROBE_CAPACITY; slot++) {
+			active_free_slots.write[ACTIVE_PROBE_CAPACITY - slot - 1] = slot;
 		}
-
-		RD::TextureFormat tf_ambient = tf_lightprobes;
-		tf_ambient.width = (PROBE_DIVISOR.x + 1);
-		tf_ambient.height = (PROBE_DIVISOR.y + 1) * (PROBE_DIVISOR.z + 1);
-		tf_ambient.format = RD::DATA_FORMAT_R16G16B16A16_SFLOAT;
-		tf_ambient.shareable_formats.clear();
-		lightprobe_ambient_tex = create_clear_texture(tf_ambient, String("HDDAGI Ambient Light Texture"));
-
-		RD::TextureFormat tf_neighbours;
-		tf_neighbours.texture_type = RD::TEXTURE_TYPE_2D_ARRAY;
-		tf_neighbours.format = RD::DATA_FORMAT_R32_UINT;
-		tf_neighbours.width = (PROBE_DIVISOR.x + 1);
-		tf_neighbours.height = (PROBE_DIVISOR.y + 1) * (PROBE_DIVISOR.z + 1);
-		tf_neighbours.depth = 1;
-		tf_neighbours.array_layers = cascades.size();
-		tf_neighbours.usage_bits = RD::TEXTURE_USAGE_STORAGE_BIT | RD::TEXTURE_USAGE_CAN_COPY_TO_BIT | RD::TEXTURE_USAGE_CAN_COPY_FROM_BIT;
-		lightprobe_neighbour_visibility_map = create_clear_texture(tf_neighbours, String("HDDAGI Neighbor Visibility Map"));
-
-		RD::TextureFormat tf_geometry_proximity = tf_neighbours;
-
-		tf_geometry_proximity.format = RD::DATA_FORMAT_R8_UNORM;
-		tf_geometry_proximity.usage_bits |= RD::TEXTURE_USAGE_SAMPLING_BIT;
-		lightprobe_geometry_proximity_map = create_clear_texture(tf_geometry_proximity, String("HDDAGI Geometry Proximity Map"));
-		lightprobe_camera_visibility_map = create_clear_texture(tf_geometry_proximity, String("HDDAGI Camera Visibility Map"));
-
 		for (uint32_t i = 0; i < cascades.size(); i++) {
-			for (int j = 0; j < 4; j++) {
-				lightprobe_camera_buffers.push_back(RD::get_singleton()->uniform_buffer_create(sizeof(HDDAGIShader::IntegrateCameraUBO)));
-			}
+			active_job_buffers.push_back(RD::get_singleton()->storage_buffer_create(active_updates_per_cascade * sizeof(uint32_t)));
+			dense_job_buffers.push_back(RD::get_singleton()->storage_buffer_create(dense_updates_per_cascade * sizeof(uint32_t)));
 		}
-
-		RD::TextureFormat tf_process_frame = tf_neighbours;
-		tf_process_frame.format = RD::DATA_FORMAT_R32_UINT;
-		lightprobe_process_frame = create_clear_texture(tf_process_frame, String("HDDAGI Lightprobe Frame"));
 	}
 
 	// Occlusion
@@ -763,13 +754,7 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 	cc.rigid_prefix_from = from;
 
 	if (scroll == HDDAGI::Cascade::DIRTY_ALL) {
-		RD::get_singleton()->texture_clear(lightprobe_hit_cache_data, Color(0, 0, 0, 0), 0, 1, cascade * frames_to_converge, frames_to_converge);
-		RD::get_singleton()->texture_clear(lightprobe_hit_cache_version_data, Color(0, 0, 0, 0), 0, 1, cascade * frames_to_converge, frames_to_converge);
-		RD::get_singleton()->texture_clear(lightprobe_moving_average_history, Color(0, 0, 0, 0), 0, 1, cascade * (probe_history_ema ? 1 : frames_to_converge), probe_history_ema ? 1 : frames_to_converge);
-		RD::get_singleton()->texture_clear(lightprobe_moving_average, Color(0, 0, 0, 0), 0, 1, cascade, 1);
-		RD::get_singleton()->texture_clear(lightprobe_specular_data, Color(0, 0, 0, 0), 0, 1, cascade, 1);
-		RD::get_singleton()->texture_clear(lightprobe_diffuse_data, Color(0, 0, 0, 0), 0, 1, cascade, 1);
-		RD::get_singleton()->texture_clear(lightprobe_process_frame, Color(0, 0, 0, 0), 0, 1, cascade, 1);
+		RD::get_singleton()->texture_clear(dense_sh_data, Color(0, 0, 0, 0), 0, 1, cascade, 1);
 	}
 
 	if (rigid_region) {
@@ -927,52 +912,6 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 			compute_list = RD::get_singleton()->compute_list_begin();
 		}
 
-		if (!rigid_region) { // Probe Scroll
-			RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.preprocess_pipeline[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_SCROLL]);
-
-			RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-					gi->hddagi_shader.preprocess_shader_version[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_SCROLL],
-					0,
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, lightprobe_specular_data),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, lightprobe_diffuse_data),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lightprobe_ambient_tex),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, lightprobe_hit_cache_data),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, lightprobe_moving_average_history),
-					RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, lightprobe_moving_average),
-					RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 7, get_lightprobe_occlusion_textures()),
-					RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
-
-			RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-
-			Vector3i dispatch_cells = dispatch_size / REGION_CELLS + Vector3i(1, 1, 1);
-
-			HDDAGIShader::PreprocessPushConstant push_constant_scroll = push_constant;
-			push_constant_scroll.upper_cascade = -1;
-			if (cascade + 1 < int(cascades.size())) {
-				const Cascade &upper = cascades[cascade + 1];
-				if (upper.dirty_regions != Cascade::DIRTY_ALL) {
-					// The parent atlas still contains its pre-scroll coverage.
-					const Vector3i upper_region = (upper.position + upper.dirty_regions) / REGION_CELLS;
-					push_constant_scroll.upper_cascade = cascade + 1;
-					for (int axis = 0; axis < 3; axis++) {
-						push_constant_scroll.upper_region_world_pos[axis] = upper_region[axis];
-					}
-				}
-			}
-
-			for (int i = 0; i < 3; i++) {
-				if (scroll[i] < 0) {
-					push_constant_scroll.offset[i] += REGION_CELLS;
-					dispatch_cells[i]--;
-				} else if (scroll[i] > 0) {
-					dispatch_cells[i]--;
-				}
-			}
-
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant_scroll, sizeof(HDDAGIShader::PreprocessPushConstant));
-			RD::get_singleton()->compute_list_dispatch(compute_list, dispatch_cells.x, dispatch_cells.y, dispatch_cells.z);
-		}
-
 		RD::get_singleton()->compute_list_add_barrier(compute_list);
 	}
 
@@ -1023,7 +962,6 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, render_aniso_normals),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, reuse_prefix ? cc.light_process_dispatch_buffer : light_process_dispatch_buffer_render),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, reuse_prefix ? cc.light_process_buffer : light_process_buffer_render),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, lightprobe_neighbour_visibility_map),
 				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 8, get_lightprobe_occlusion_textures()),
 				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 9, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
 				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, voxel_page_table),
@@ -1063,88 +1001,6 @@ void GI::HDDAGI::render_region(Ref<RenderSceneBuffersRD> p_render_buffers, int p
 
 		cascades[cascade].static_lights_dirty = true;
 		cascades[cascade].dynamic_lights_dirty = true;
-	}
-
-	auto timestamp_store_pass = [&](const char *p_name) {
-		if (RSG::utilities->capturing_timestamps) {
-			RD::get_singleton()->compute_list_end();
-			RSG::utilities->capture_timestamp(p_name);
-			compute_list = RD::get_singleton()->compute_list_begin();
-		}
-	};
-	timestamp_store_pass("HDDAGI Store Probe Neighbors");
-	{ // Probe Neighbors (no barrier needed)
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.preprocess_pipeline[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_NEIGHBOURS]);
-
-		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-				gi->hddagi_shader.preprocess_shader_version[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_NEIGHBOURS],
-				0,
-				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 1, get_lightprobe_occlusion_textures()),
-				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 2, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lightprobe_neighbour_visibility_map)
-
-		);
-
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-
-		Vector3i dispatch_cells = dispatch_size / REGION_CELLS + Vector3i(1, 1, 1);
-
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::PreprocessPushConstant));
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, dispatch_cells.x, dispatch_cells.y, dispatch_cells.z);
-	}
-
-	timestamp_store_pass("HDDAGI Store Probe Proximity");
-	{ // Probe geometry proximity (no barrier needed)
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.preprocess_pipeline[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_GEOMETRY_PROXIMITY]);
-
-		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-				gi->hddagi_shader.preprocess_shader_version[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_GEOMETRY_PROXIMITY],
-				0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, voxel_region_tex),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, lightprobe_geometry_proximity_map),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, voxel_bits_tex));
-
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-
-		Vector3i dispatch_cells = (rigid_region ? size : cascade_size) / REGION_CELLS + Vector3i(1, 1, 1);
-
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::PreprocessPushConstant));
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, dispatch_cells.x, dispatch_cells.y, dispatch_cells.z);
-	}
-
-	timestamp_store_pass("HDDAGI Store Probe Frames");
-	{ // Probe frames
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.preprocess_pipeline[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_UPDATE_FRAMES]);
-
-		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-				gi->hddagi_shader.preprocess_shader_version[HDDAGIShader::PRE_PROCESS_LIGHTPROBE_UPDATE_FRAMES],
-				0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, lightprobe_process_frame));
-
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
-
-		Vector3i dispatch_cells = (rigid_region ? size : cascade_size) / REGION_CELLS + Vector3i(1, 1, 1);
-
-		HDDAGIShader::PreprocessPushConstant push_constant_scroll = push_constant;
-
-		if (!rigid_region && scroll != HDDAGI::Cascade::DIRTY_ALL) {
-			// Only edge if not all dirty
-			for (int i = 0; i < 3; i++) {
-				if (scroll[i] < 0) {
-					push_constant_scroll.offset[i] += REGION_CELLS;
-					dispatch_cells[i]--;
-				} else if (scroll[i] > 0) {
-					dispatch_cells[i]--;
-				}
-			}
-		}
-
-		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant_scroll, sizeof(HDDAGIShader::PreprocessPushConstant));
-		if (rigid_region) {
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, dispatch_cells.x, dispatch_cells.y, dispatch_cells.z);
-		} else {
-			RD::get_singleton()->compute_list_dispatch(compute_list, dispatch_cells.x, dispatch_cells.y, dispatch_cells.z);
-		}
 	}
 
 	RD::get_singleton()->compute_list_end();
@@ -1223,6 +1079,9 @@ GI::HDDAGI::~HDDAGI() {
 	if (debug_probes_scene_data_ubo.is_valid()) {
 		RD::get_singleton()->free_rid(debug_probes_scene_data_ubo);
 	}
+	if (debug_probes_state_buffer.is_valid()) {
+		RD::get_singleton()->free_rid(debug_probes_state_buffer);
+	}
 
 	for (int i = 0; i < lightprobe_camera_buffers.size(); i++) {
 		RD::get_singleton()->free_rid(lightprobe_camera_buffers[i]);
@@ -1237,18 +1096,11 @@ GI::HDDAGI::~HDDAGI() {
 		voxel_bits_tex,
 		voxel_region_tex,
 		region_version_data,
-		lightprobe_specular_data,
-		lightprobe_diffuse_data,
-		lightprobe_ambient_tex,
-		lightprobe_diffuse_filter_data,
-		lightprobe_hit_cache_data,
-		lightprobe_hit_cache_version_data,
-		lightprobe_moving_average,
-		lightprobe_moving_average_history,
-		lightprobe_neighbour_visibility_map,
-		lightprobe_geometry_proximity_map,
 		lightprobe_camera_visibility_map,
-		lightprobe_process_frame,
+		dense_sh_data,
+		active_radiance_data,
+		active_hit_cache_data,
+		active_hit_version_data,
 		occlusion_data[0],
 		occlusion_data[1],
 		occlusion_correction[0],
@@ -1258,6 +1110,21 @@ GI::HDDAGI::~HDDAGI() {
 		if (texture.is_valid() && RD::get_singleton()->texture_is_valid(texture)) {
 			RD::get_singleton()->free_rid(texture);
 		}
+	}
+	RD::get_singleton()->free_rid(active_positions_buffer);
+	RD::get_singleton()->free_rid(active_slot_map_buffer);
+	RD::get_singleton()->free_rid(active_select_flags_buffer);
+	RD::get_singleton()->free_rid(active_select_keys_buffer);
+	RD::get_singleton()->free_rid(active_select_states_buffer);
+	RD::get_singleton()->free_rid(active_select_candidates_buffer);
+	RD::get_singleton()->free_rid(active_select_candidate_count_buffer);
+	RD::get_singleton()->free_rid(active_select_new_candidates_buffer);
+	RD::get_singleton()->free_rid(active_select_new_count_buffer);
+	for (RID buffer : active_job_buffers) {
+		RD::get_singleton()->free_rid(buffer);
+	}
+	for (RID buffer : dense_job_buffers) {
+		RD::get_singleton()->free_rid(buffer);
 	}
 }
 
@@ -1344,6 +1211,362 @@ void GI::HDDAGI::update(RID p_env, const Vector3 &p_world_anchor, const Vector3 
 	update_frame++;
 }
 
+static uint64_t hddagi_active_probe_key(uint32_t p_cascade, const Vector3i &p_world_cell) {
+	return (uint64_t(p_cascade) << 48) | (uint64_t(uint16_t(p_world_cell.x)) << 32) | (uint64_t(uint16_t(p_world_cell.y)) << 16) | uint64_t(uint16_t(p_world_cell.z));
+}
+
+struct HDDAGIActiveCandidate {
+	uint64_t key;
+	float distance_sq;
+};
+
+struct HDDAGIActiveCandidateSort {
+	_FORCE_INLINE_ bool operator()(const HDDAGIActiveCandidate &a, const HDDAGIActiveCandidate &b) const {
+		return a.distance_sq < b.distance_sq;
+	}
+};
+
+struct HDDAGIActiveUpdateCandidate {
+	uint32_t slot;
+	uint32_t age;
+	bool initialized;
+};
+
+struct HDDAGIActiveUpdateCandidateSort {
+	_FORCE_INLINE_ bool operator()(const HDDAGIActiveUpdateCandidate &a, const HDDAGIActiveUpdateCandidate &b) const {
+		if (a.initialized != b.initialized) {
+			return a.initialized;
+		}
+		return a.age > b.age;
+	}
+};
+
+void GI::HDDAGI::update_active_probe_selection(const Transform3D &p_cam_transform, const Projection *p_projections, uint32_t p_view_count) {
+	Vector3i dense_axis = cascade_size / int(dense_probe_stride) + Vector3i(1, 1, 1);
+	uint32_t dense_count = uint32_t(dense_axis.x * dense_axis.y * dense_axis.z);
+	Vector<Vector<HDDAGIActiveCandidate>> cascade_candidates;
+	cascade_candidates.resize(cascades.size());
+
+	for (uint32_t cascade_index = 0; cascade_index < cascades.size(); cascade_index++) {
+		Vector3 cascade_pos = Vector3((Vector3i(1, 1, 1) * -(cascade_size / 2) + cascades[cascade_index].position)) * cascades[cascade_index].cell_size;
+		Transform3D local_xform = p_cam_transform;
+		local_xform.scale(Vector3(1, y_mult, 1) / cascades[cascade_index].cell_size);
+		// Scale the camera into cascade-cell space first, then subtract the
+		// cascade origin, which is already expressed in that space.
+		const Vector3i cascade_origin = cascades[cascade_index].position - cascade_size / 2;
+		local_xform.origin -= Vector3(cascade_origin.x, cascade_origin.y * y_mult, cascade_origin.z);
+		AABB frustum_bounds;
+		bool bounds_initialized = false;
+		Vector<Vector<Plane>> camera_planes;
+		camera_planes.resize(p_view_count);
+		for (uint32_t view = 0; view < p_view_count; view++) {
+			camera_planes.write[view] = p_projections[view].get_projection_planes(local_xform);
+			Vector3 endpoints[8];
+			p_projections[view].get_endpoints(local_xform, endpoints);
+			for (int i = 0; i < 8; i++) {
+				if (!bounds_initialized) {
+					frustum_bounds = AABB(endpoints[i], Vector3());
+					bounds_initialized = true;
+				} else {
+					frustum_bounds = frustum_bounds.expand(endpoints[i]);
+				}
+			}
+		}
+		if (!bounds_initialized) {
+			continue;
+		}
+		frustum_bounds.position -= Vector3(float(dense_probe_stride), float(dense_probe_stride), float(dense_probe_stride));
+		frustum_bounds.size += Vector3(float(dense_probe_stride * 2), float(dense_probe_stride * 2), float(dense_probe_stride * 2));
+		Vector3i first_probe;
+		Vector3i last_probe;
+		bool bounds_overlap = true;
+		for (int axis = 0; axis < 3; axis++) {
+			const int max_probe = dense_axis[axis] - 1;
+			const real_t max_position = real_t(max_probe * int(dense_probe_stride));
+			const real_t bounds_min = frustum_bounds.position[axis];
+			const real_t bounds_max = bounds_min + frustum_bounds.size[axis];
+			if (bounds_max < 0.0 || bounds_min > max_position) {
+				bounds_overlap = false;
+				break;
+			}
+			first_probe[axis] = CLAMP(int(Math::ceil(bounds_min / real_t(dense_probe_stride))), 0, max_probe);
+			last_probe[axis] = CLAMP(int(Math::floor(bounds_max / real_t(dense_probe_stride))), 0, max_probe);
+			if (first_probe[axis] > last_probe[axis]) {
+				bounds_overlap = false;
+				break;
+			}
+		}
+		if (!bounds_overlap) {
+			continue;
+		}
+		for (int z = first_probe.z; z <= last_probe.z; z++) {
+			for (int y = first_probe.y; y <= last_probe.y; y++) {
+				for (int x = first_probe.x; x <= last_probe.x; x++) {
+					Vector3 point(x * int(dense_probe_stride), y * int(dense_probe_stride), z * int(dense_probe_stride));
+					bool inside_any_view = false;
+					for (uint32_t view = 0; view < p_view_count && !inside_any_view; view++) {
+						inside_any_view = true;
+						for (const Plane &plane : camera_planes[view]) {
+							const real_t halo = real_t(dense_probe_stride) * (Math::abs(plane.normal.x) + Math::abs(plane.normal.y) + Math::abs(plane.normal.z));
+							if (plane.normal.dot(point) > plane.d + halo) {
+								inside_any_view = false;
+								break;
+							}
+						}
+					}
+					if (!inside_any_view) {
+						continue;
+					}
+					Vector3i world_cell = Vector3i(x, y, z) + cascades[cascade_index].position / int(dense_probe_stride);
+					Vector3 world_point = cascade_pos + Vector3(point.x * cascades[cascade_index].cell_size, point.y * cascades[cascade_index].cell_size, point.z * cascades[cascade_index].cell_size);
+					world_point.y /= y_mult;
+					cascade_candidates.ptrw()[cascade_index].push_back({ hddagi_active_probe_key(cascade_index, world_cell), world_point.distance_squared_to(p_cam_transform.origin) });
+				}
+			}
+		}
+		if (!cascade_candidates[cascade_index].is_empty()) {
+			SortArray<HDDAGIActiveCandidate, HDDAGIActiveCandidateSort> sorter;
+			sorter.sort(cascade_candidates.ptrw()[cascade_index].ptrw(), cascade_candidates[cascade_index].size());
+		}
+	}
+
+	Vector<uint8_t> desired;
+	desired.resize(ACTIVE_PROBE_CAPACITY);
+	desired.fill(0);
+	uint8_t *desired_ptr = desired.ptrw();
+	ActiveProbeSlot *active_slots_ptr = active_slots.ptrw();
+	for (const Vector<HDDAGIActiveCandidate> &candidates : cascade_candidates) {
+		for (const HDDAGIActiveCandidate &candidate : candidates) {
+			uint64_t key = candidate.key;
+			HashMap<uint64_t, uint32_t>::Iterator it = active_slot_lookup.find(key);
+			if (it) {
+				desired_ptr[it->value] = 1;
+			}
+		}
+	}
+
+	auto retire_active_slot = [&](uint32_t p_slot) {
+		active_slot_lookup.erase(hddagi_active_probe_key(active_slots_ptr[p_slot].cascade, active_slots_ptr[p_slot].world_cell));
+		uint32_t valid_index = active_valid_slot_indices[p_slot];
+		uint32_t last_slot = active_valid_slots[active_valid_slots.size() - 1];
+			active_valid_slots.write[valid_index] = last_slot;
+			active_valid_slot_indices.write[last_slot] = valid_index;
+		active_valid_slots.resize(active_valid_slots.size() - 1);
+			active_valid_slot_indices.write[p_slot] = 0xFFFFFFFFu;
+		active_free_slots.push_back(p_slot);
+		active_slots_ptr[p_slot].valid = false;
+		active_slots_ptr[p_slot].initialized = false;
+	};
+	for (uint32_t index = 0; index < active_valid_slots.size();) {
+		uint32_t slot = active_valid_slots[index];
+		if (desired_ptr[slot]) {
+			index++;
+		} else {
+			retire_active_slot(slot);
+		}
+	}
+
+	bool slots_available = true;
+	for (uint32_t candidate_index = 0; slots_available; candidate_index++) {
+		bool any_candidate = false;
+		for (uint32_t cascade_index = 0; cascade_index < cascade_candidates.size(); cascade_index++) {
+			if (candidate_index >= cascade_candidates[cascade_index].size()) {
+				continue;
+			}
+			any_candidate = true;
+			uint64_t key = cascade_candidates[cascade_index][candidate_index].key;
+			if (active_slot_lookup.has(key)) {
+				continue;
+			}
+			if (active_free_slots.is_empty()) {
+				slots_available = false;
+				break;
+			}
+			uint32_t free_slot = active_free_slots[active_free_slots.size() - 1];
+			active_free_slots.resize(active_free_slots.size() - 1);
+			Vector3i world_cell(int16_t((key >> 32) & 0xFFFF), int16_t((key >> 16) & 0xFFFF), int16_t(key & 0xFFFF));
+			active_slots_ptr[free_slot].world_cell = world_cell;
+			active_slots_ptr[free_slot].cell = world_cell - cascades[cascade_index].position / int(dense_probe_stride);
+			active_slots_ptr[free_slot].cascade = cascade_index;
+			active_slots_ptr[free_slot].last_update = 0;
+			active_slots_ptr[free_slot].direction_cursor = 0;
+			active_slots_ptr[free_slot].valid = true;
+			active_slots_ptr[free_slot].initialized = true;
+			active_valid_slot_indices.write[free_slot] = active_valid_slots.size();
+			active_valid_slots.push_back(free_slot);
+			active_slot_lookup.insert(key, free_slot);
+		}
+		if (!any_candidate) {
+			break;
+		}
+	}
+
+	active_slot_map.fill(0xFFFFFFFFu);
+	Vector<uint32_t> positions;
+	positions.resize(ACTIVE_PROBE_CAPACITY * 4);
+	positions.fill(0xFFFFFFFFu);
+	uint32_t *positions_ptr = positions.ptrw();
+	uint32_t *active_slot_map_ptr = active_slot_map.ptrw();
+	for (uint32_t slot : active_valid_slots) {
+		active_slots_ptr[slot].cell = active_slots_ptr[slot].world_cell - cascades[active_slots_ptr[slot].cascade].position / int(dense_probe_stride);
+		const ActiveProbeSlot &probe = active_slots_ptr[slot];
+		positions_ptr[slot * 4 + 0] = uint32_t(probe.cell.x);
+		positions_ptr[slot * 4 + 1] = uint32_t(probe.cell.y);
+		positions_ptr[slot * 4 + 2] = uint32_t(probe.cell.z);
+		positions_ptr[slot * 4 + 3] = probe.cascade;
+		uint32_t map_index = probe.cascade * dense_count + uint32_t(probe.cell.x + dense_axis.x * (probe.cell.y + dense_axis.y * probe.cell.z));
+		// A newly registered slot is initialized by its first scheduled GPU job.
+		// Keep it on the Dense SH fallback until that job has had a frame to run.
+		if (!probe.initialized) {
+			active_slot_map_ptr[map_index] = slot;
+		}
+	}
+	RD::get_singleton()->buffer_update(active_positions_buffer, 0, positions.size() * sizeof(uint32_t), positions.ptr());
+	RD::get_singleton()->buffer_update(active_slot_map_buffer, 0, active_slot_map.size() * sizeof(uint32_t), active_slot_map.ptr());
+
+	for (uint32_t cascade_index = 0; cascade_index < cascades.size(); cascade_index++) {
+		Vector<uint32_t> dense_jobs;
+		dense_jobs.resize(dense_updates_per_cascade);
+		dense_jobs.fill(0xFFFFFFFFu);
+		uint32_t dense_found = 0;
+		uint32_t dense_cursor = dense_probe_cursor[cascade_index] % MAX(dense_count, 1u);
+		for (uint32_t step = 0; step < dense_count && dense_found < dense_updates_per_cascade; step++) {
+			uint32_t probe_index = (dense_cursor + step) % dense_count;
+			if (active_slot_map[cascade_index * dense_count + probe_index] != 0xFFFFFFFFu) {
+				continue;
+			}
+			dense_jobs.ptrw()[dense_found++] = probe_index;
+			dense_cursor = (probe_index + 1) % dense_count;
+		}
+		dense_probe_cursor[cascade_index] = dense_cursor;
+		RD::get_singleton()->buffer_update(dense_job_buffers[cascade_index], 0, dense_jobs.size() * sizeof(uint32_t), dense_jobs.ptr());
+
+		Vector<uint32_t> jobs;
+		jobs.resize(active_updates_per_cascade);
+		jobs.fill(0xFFFFFFFFu);
+		Vector<HDDAGIActiveUpdateCandidate> update_candidates;
+		for (uint32_t slot : active_valid_slots) {
+			if (active_slots_ptr[slot].cascade == cascade_index) {
+				update_candidates.push_back({ slot, active_probe_frame - active_slots_ptr[slot].last_update, active_slots_ptr[slot].initialized });
+			}
+		}
+		if (!update_candidates.is_empty()) {
+			SortArray<HDDAGIActiveUpdateCandidate, HDDAGIActiveUpdateCandidateSort> sorter;
+			sorter.sort(update_candidates.ptrw(), update_candidates.size());
+		}
+		uint32_t found = MIN(active_updates_per_cascade, uint32_t(update_candidates.size()));
+		for (uint32_t i = 0; i < found; i++) {
+			uint32_t slot = update_candidates[i].slot;
+			jobs.ptrw()[i] = slot | (active_slots_ptr[slot].direction_cursor << 16u) | (active_slots_ptr[slot].initialized ? 0x80000000u : 0u);
+			active_slots_ptr[slot].direction_cursor = (active_slots_ptr[slot].direction_cursor + active_rays_per_update) & 255u;
+			active_slots_ptr[slot].initialized = false;
+			active_slots_ptr[slot].last_update = active_probe_frame;
+		}
+		RD::get_singleton()->buffer_update(active_job_buffers[cascade_index], 0, jobs.size() * sizeof(uint32_t), jobs.ptr());
+	}
+	active_probe_frame++;
+}
+
+void GI::HDDAGI::update_active_probe_selection_gpu(uint32_t p_view_count) {
+	RD *rd = RD::get_singleton();
+	const uint32_t dense_count = uint32_t((cascade_size.x / int(dense_probe_stride) + 1) * (cascade_size.y / int(dense_probe_stride) + 1) * (cascade_size.z / int(dense_probe_stride) + 1));
+	const uint32_t candidate_count = dense_count * cascades.size();
+	const uint32_t dispatch_candidates = (candidate_count + 63u) / 64u;
+	const uint32_t dispatch_slots = (ACTIVE_PROBE_CAPACITY + 63u) / 64u;
+	const uint32_t frame_token = active_probe_frame + 1u;
+
+	rd->buffer_clear(active_select_flags_buffer, 0, candidate_count * sizeof(uint32_t));
+	rd->buffer_clear(active_select_candidate_count_buffer, 0, sizeof(uint32_t));
+	rd->buffer_clear(active_select_new_count_buffer, 0, sizeof(uint32_t));
+
+	HDDAGIShader::IntegratePushConstant push_constant = {};
+	push_constant.grid_size[0] = cascade_size.x;
+	push_constant.grid_size[1] = cascade_size.y;
+	push_constant.grid_size[2] = cascade_size.z;
+	push_constant.max_cascades = cascades.size();
+	push_constant.probe_axis_size[0] = cascade_size.x / int(dense_probe_stride) + 1;
+	push_constant.probe_axis_size[1] = cascade_size.y / int(dense_probe_stride) + 1;
+	push_constant.probe_axis_size[2] = cascade_size.z / int(dense_probe_stride) + 1;
+	push_constant.dense_probe_stride = dense_probe_stride;
+	push_constant.dense_updates_per_cascade = active_updates_per_cascade;
+	push_constant.dense_rays_per_update = active_rays_per_update;
+	push_constant.global_frame = frame_token;
+
+	auto get_uniform_set = [&](int p_mode, RID p_camera, RID p_jobs) {
+		LocalVector<RD::Uniform> uniforms;
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 1, active_select_flags_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 2, p_camera));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, active_select_keys_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, active_select_states_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, active_select_candidates_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, active_select_candidate_count_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, active_select_new_candidates_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, active_select_new_count_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 9, active_slot_map_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 10, active_positions_buffer));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 11, p_jobs));
+		uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, cascades_ubo));
+		return UniformSetCacheRD::get_singleton()->get_cache_vec(gi->hddagi_shader.active_select_shader_version[p_mode], 0, uniforms);
+	};
+
+	RD::ComputeListID compute_list = rd->compute_list_begin();
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_MARK]);
+	for (uint32_t cascade = 0; cascade < cascades.size(); cascade++) {
+		push_constant.cascade = cascade;
+		for (uint32_t view = 0; view < p_view_count; view++) {
+			RID uniform_set = get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_MARK, lightprobe_camera_buffers[cascade * 4 + view], active_job_buffers[0]);
+			rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+			rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+			rd->compute_list_dispatch(compute_list, (dense_count + 63u) / 64u, 1, 1);
+		}
+	}
+	rd->compute_list_add_barrier(compute_list);
+
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_COMPACT]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_COMPACT, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_candidates, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_MATCH]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_MATCH, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_candidates, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_CLEANUP]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_CLEANUP, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_slots, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_ASSIGN]);
+	rd->compute_list_bind_uniform_set(compute_list, get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_ASSIGN, lightprobe_camera_buffers[0], active_job_buffers[0]), 0);
+	rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+	rd->compute_list_dispatch(compute_list, dispatch_candidates, 1, 1);
+	rd->compute_list_add_barrier(compute_list);
+
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_JOBS]);
+	for (uint32_t cascade = 0; cascade < cascades.size(); cascade++) {
+		push_constant.cascade = cascade;
+		RID uniform_set = get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_JOBS, lightprobe_camera_buffers[0], active_job_buffers[cascade]);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+		rd->compute_list_dispatch(compute_list, 1, 1, 1);
+	}
+	rd->compute_list_add_barrier(compute_list);
+	rd->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.active_select_pipeline[HDDAGIShader::ACTIVE_SELECT_MODE_DENSE_JOBS]);
+	for (uint32_t cascade = 0; cascade < cascades.size(); cascade++) {
+		push_constant.cascade = cascade;
+		RID uniform_set = get_uniform_set(HDDAGIShader::ACTIVE_SELECT_MODE_DENSE_JOBS, lightprobe_camera_buffers[0], dense_job_buffers[cascade]);
+		rd->compute_list_bind_uniform_set(compute_list, uniform_set, 0);
+		rd->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+		rd->compute_list_dispatch(compute_list, 1, 1, 1);
+	}
+	rd->compute_list_end();
+	active_probe_frame++;
+}
+
 void GI::HDDAGI::update_light() {
 	RD::get_singleton()->draw_command_begin_label("HDDAGI Update dynamic Light");
 	RENDER_TIMESTAMP("HDDAGI Surface Lighting Begin");
@@ -1408,7 +1631,7 @@ void GI::HDDAGI::update_light() {
 		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 14, voxel_page_table));
 		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, cascades_ubo));
 		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 8, cascade.light_position_bufer));
-		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, lightprobe_diffuse_tex));
+		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, dense_sh_data));
 		direct_light_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 13, cascade.light_region_buffer));
 
 		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(
@@ -1454,6 +1677,10 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 	push_constant.history_mode = probe_history_ema;
 	push_constant.history_response = CLAMP(float(GLOBAL_GET("rendering/global_illumination/hddagi/world_probe_light_response")), 0.0f, 1.0f);
 	push_constant.ray_bias = probe_bias;
+	push_constant.dense_probe_stride = dense_probe_stride;
+	push_constant.dense_rays_per_update = dense_rays_per_update;
+	push_constant.dense_updates_per_cascade = dense_updates_per_cascade;
+	push_constant.dense_history_max_weight = dense_history_max_weight;
 	push_constant.store_ambient_texture = RendererSceneRenderRD::get_singleton()->environment_get_volumetric_fog_enabled(p_env);
 	push_constant.y_mult = y_mult;
 
@@ -1477,7 +1704,7 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 		} else if (background == RSE::ENV_BG_SKY) {
 			if (p_sky && p_sky->radiance.is_valid()) {
 				integrate_sky_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-						gi->hddagi_shader.integrate.version_get_shader(gi->hddagi_shader.integrate_shader, 0),
+						gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_DENSE_SH],
 						1,
 						RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 0, p_sky->radiance),
 						RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 1, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
@@ -1502,11 +1729,11 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 
 		// Setup buffers first (must be done outside compute list).
 		for (uint32_t i = 0; i < cascades.size(); i++) {
-			Vector3 cascade_pos = Vector3((Vector3i(1, 1, 1) * -(cascade_size / 2) + cascades[i].position)) * cascades[i].cell_size;
 			float cascade_to_cell = 1.0 / cascades[i].cell_size;
 			Transform3D local_xform = p_cam_transform;
-			local_xform.origin -= cascade_pos;
 			local_xform.scale(Vector3(1, y_mult, 1) * cascade_to_cell);
+			Vector3i cascade_origin = cascades[i].position - cascade_size / 2;
+			local_xform.origin -= Vector3(cascade_origin.x, cascade_origin.y * y_mult, cascade_origin.z);
 
 			for (uint32_t j = 0; j < p_view_count; j++) {
 				Vector<Plane> planes = p_projections[j].get_projection_planes(local_xform);
@@ -1561,77 +1788,69 @@ void GI::HDDAGI::update_probes(RID p_env, RID p_camera_attributes, SkyRD::Sky *p
 		}
 		RD::get_singleton()->compute_list_end();
 	}
-
-	Vector3i probe_axis_count = cascade_size / REGION_CELLS + Vector3i(1, 1, 1);
-	RENDER_TIMESTAMP("HDDAGI World Probe Integrate/Filter Begin");
-	render_pass++;
-
-	LocalVector<RD::Uniform> integrate_uniforms = {
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, voxel_bits_tex),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, voxel_region_tex),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, voxel_data),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, voxel_page_table),
-		RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 4, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, lightprobe_specular_data),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, lightprobe_diffuse_data),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, lightprobe_ambient_tex),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, lightprobe_hit_cache_data),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 9, lightprobe_hit_cache_version_data),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, region_version_data),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 11, lightprobe_moving_average_history),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, lightprobe_moving_average),
-		RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, cascades_ubo),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 14, lightprobe_process_frame),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 15, lightprobe_geometry_proximity_map),
-		RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 16, lightprobe_camera_visibility_map),
-		RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 17, gi->hddagi_shader.integrate_lookup_buffer)
-	};
-	RID integrate_uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_PROCESS], 0, integrate_uniforms);
+	update_active_probe_selection_gpu(p_view_count);
 
 	RD::ComputeListID compute_list = RD::get_singleton()->compute_list_begin();
-	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.integrate_pipeline[HDDAGIShader::INTEGRATE_MODE_PROCESS]);
-	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, integrate_uniform_set, 0);
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.integrate_pipeline[HDDAGIShader::INTEGRATE_MODE_DENSE_SH]);
 	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, integrate_sky_uniform_set, 1);
 
 	for (uint32_t i = 0; i < cascades.size(); i++) {
+		RID dense_sh_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
+				gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_DENSE_SH], 0,
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, voxel_bits_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, voxel_region_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, voxel_data),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, voxel_page_table),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, dense_sh_data),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 6, active_slot_map_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 7, dense_job_buffers[i]),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, cascades_ubo));
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, dense_sh_uniform_set, 0);
 		push_constant.cascade = i;
-		push_constant.motion_accum = cascades[i].motion_accum;
-		cascades[i].motion_accum = 0; // Clear after use.
-
-		push_constant.world_offset[0] = cascades[i].position.x / probe_divisor;
-		push_constant.world_offset[1] = cascades[i].position.y / probe_divisor;
-		push_constant.world_offset[2] = cascades[i].position.z / probe_divisor;
-
+		push_constant.world_offset[0] = cascades[i].position.x / int(dense_probe_stride);
+		push_constant.world_offset[1] = cascades[i].position.y / int(dense_probe_stride);
+		push_constant.world_offset[2] = cascades[i].position.z / int(dense_probe_stride);
+		push_constant.probe_axis_size[0] = cascade_size[0] / int(dense_probe_stride) + 1;
+		push_constant.probe_axis_size[1] = cascade_size[1] / int(dense_probe_stride) + 1;
+		push_constant.probe_axis_size[2] = cascade_size[2] / int(dense_probe_stride) + 1;
 		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
-		RD::get_singleton()->compute_list_dispatch_threads(compute_list, probe_axis_count.x * LIGHTPROBE_OCT_SIZE, probe_axis_count.y * probe_axis_count.z * LIGHTPROBE_OCT_SIZE, 1);
+		RD::get_singleton()->compute_list_dispatch(compute_list, dense_updates_per_cascade, 1, 1);
 	}
 
-	if (using_probe_filter) {
-		RD::get_singleton()->compute_list_add_barrier(compute_list);
-		RENDER_TIMESTAMP("HDDAGI World Probe Filter");
-
-		RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.integrate_pipeline[HDDAGIShader::INTEGRATE_MODE_FILTER]);
-
-		integrate_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
-				gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_FILTER],
+	RD::get_singleton()->compute_list_add_barrier(compute_list);
+	RD::get_singleton()->compute_list_bind_compute_pipeline(compute_list, gi->hddagi_shader.integrate_pipeline[HDDAGIShader::INTEGRATE_MODE_ACTIVE_WP]);
+	RD::get_singleton()->compute_list_bind_uniform_set(compute_list, integrate_sky_uniform_set, 1);
+	for (uint32_t i = 0; i < cascades.size(); i++) {
+		RID active_uniform_set = UniformSetCacheRD::get_singleton()->get_cache(
+				gi->hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_ACTIVE_WP],
 				0,
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, lightprobe_diffuse_data),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, lightprobe_diffuse_filter_data),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 3, lightprobe_neighbour_visibility_map),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 4, lightprobe_geometry_proximity_map),
-				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 5, lightprobe_camera_visibility_map));
-
-		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, integrate_uniform_set, 0);
-
-		for (uint32_t i = 0; i < cascades.size(); i++) {
-			push_constant.cascade = i;
-			push_constant.world_offset[0] = cascades[i].position.x / probe_divisor;
-			push_constant.world_offset[1] = cascades[i].position.y / probe_divisor;
-			push_constant.world_offset[2] = cascades[i].position.z / probe_divisor;
-
-			RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
-			RD::get_singleton()->compute_list_dispatch_threads(compute_list, probe_axis_count.x * LIGHTPROBE_OCT_SIZE, probe_axis_count.y * probe_axis_count.z * LIGHTPROBE_OCT_SIZE, 1);
-		}
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, voxel_bits_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, voxel_region_tex),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, voxel_data),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 18, voxel_page_table),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 4, active_job_buffers[i]),
+				RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 5, active_positions_buffer),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 6, active_radiance_data),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 7, active_hit_cache_data),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 8, active_hit_version_data),
+				RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 9, dense_sh_data),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 10, region_version_data),
+				RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 11, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
+				RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 12, dense_sh_data),
+				RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 13, cascades_ubo));
+		RD::get_singleton()->compute_list_bind_uniform_set(compute_list, active_uniform_set, 0);
+		push_constant.cascade = i;
+		push_constant.world_offset[0] = cascades[i].position.x / int(dense_probe_stride);
+		push_constant.world_offset[1] = cascades[i].position.y / int(dense_probe_stride);
+		push_constant.world_offset[2] = cascades[i].position.z / int(dense_probe_stride);
+		push_constant.probe_axis_size[0] = cascade_size[0] / int(dense_probe_stride) + 1;
+		push_constant.probe_axis_size[1] = cascade_size[1] / int(dense_probe_stride) + 1;
+		push_constant.probe_axis_size[2] = cascade_size[2] / int(dense_probe_stride) + 1;
+		push_constant.dense_rays_per_update = active_rays_per_update;
+		push_constant.dense_history_max_weight = dense_history_max_weight;
+		push_constant.pad = active_history_max_weight;
+		RD::get_singleton()->compute_list_set_push_constant(compute_list, &push_constant, sizeof(HDDAGIShader::IntegratePushConstant));
+		RD::get_singleton()->compute_list_dispatch(compute_list, active_updates_per_cascade, 1, 1);
 	}
 
 	RD::get_singleton()->compute_list_end();
@@ -3327,10 +3546,6 @@ void GI::init(SkyRD *p_sky) {
 		preprocess_modes.push_back("\n#define MODE_LIGHT_SCROLL\n");
 		preprocess_modes.push_back("\n#define MODE_OCCLUSION\n");
 		preprocess_modes.push_back("\n#define MODE_OCCLUSION_FILTER\n");
-		preprocess_modes.push_back("\n#define MODE_LIGHTPROBE_SCROLL\n");
-		preprocess_modes.push_back("\n#define MODE_LIGHTPROBE_NEIGHBOURS\n");
-		preprocess_modes.push_back("\n#define MODE_LIGHTPROBE_GEOMETRY_PROXIMITY\n");
-		preprocess_modes.push_back("\n#define MODE_LIGHTPROBE_UPDATE_FRAMES\n");
 
 		String defines = "\n#define LIGHTPROBE_OCT_SIZE " + itos(HDDAGI::LIGHTPROBE_OCT_SIZE) + "\n#define OCCLUSION_OCT_SIZE " + itos(HDDAGI::OCCLUSION_OCT_SIZE) + "\n#define OCCLUSION_OCT_SIZE_HALF " + itos(HDDAGI::OCCLUSION_OCT_SIZE / 2) + "\n#define OCCLUSION_SUBPIXELS " + itos(HDDAGI::OCCLUSION_SUBPIXELS) + "\n";
 
@@ -3393,15 +3608,30 @@ void GI::init(SkyRD *p_sky) {
 		}
 
 		Vector<String> integrate_modes;
-		integrate_modes.push_back("\n#define MODE_PROCESS\n");
-		integrate_modes.push_back("\n#define MODE_FILTER\n");
 		integrate_modes.push_back("\n#define MODE_CAMERA_VISIBILITY\n");
+		integrate_modes.push_back("\n#define MODE_DENSE_SH\n");
+		integrate_modes.push_back("\n#define MODE_ACTIVE_WP\n");
 		hddagi_shader.integrate.initialize(integrate_modes, defines);
 		hddagi_shader.integrate_shader = hddagi_shader.integrate.version_create();
 
 		for (int i = 0; i < HDDAGIShader::INTEGRATE_MODE_MAX; i++) {
 			hddagi_shader.integrate_shader_version[i] = hddagi_shader.integrate.version_get_shader(hddagi_shader.integrate_shader, i);
 			hddagi_shader.integrate_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.integrate_shader_version[i]);
+		}
+
+		Vector<String> active_select_modes;
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_MARK\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_COMPACT\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_MATCH\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_CLEANUP\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_ASSIGN\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_JOBS\n");
+		active_select_modes.push_back("\n#define MODE_ACTIVE_SELECT_DENSE_JOBS\n");
+		hddagi_shader.active_select.initialize(active_select_modes, defines);
+		hddagi_shader.active_select_shader = hddagi_shader.active_select.version_create();
+		for (int i = 0; i < HDDAGIShader::ACTIVE_SELECT_MODE_MAX; i++) {
+			hddagi_shader.active_select_shader_version[i] = hddagi_shader.active_select.version_get_shader(hddagi_shader.active_select_shader, i);
+			hddagi_shader.active_select_pipeline[i] = RD::get_singleton()->compute_pipeline_create(hddagi_shader.active_select_shader_version[i]);
 		}
 
 		Vector<RD::Uniform> uniforms;
@@ -3416,7 +3646,7 @@ void GI::init(SkyRD *p_sky) {
 				RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)));
 		hddagi_shader.integrate_default_sky_uniform_set = RD::get_singleton()->uniform_set_create(
 				uniforms,
-				hddagi_shader.integrate.version_get_shader(hddagi_shader.integrate_shader, 0),
+				hddagi_shader.integrate_shader_version[HDDAGIShader::INTEGRATE_MODE_DENSE_SH],
 				1);
 	}
 
@@ -3708,6 +3938,9 @@ void GI::free() {
 	}
 	if (hddagi_shader.integrate_shader.is_valid()) {
 		hddagi_shader.integrate.version_free(hddagi_shader.integrate_shader);
+	}
+	if (hddagi_shader.active_select_shader.is_valid()) {
+		hddagi_shader.active_select.version_free(hddagi_shader.active_select_shader);
 	}
 	if (hddagi_shader.light_cull_shader.is_valid()) {
 		hddagi_shader.light_cull.version_free(hddagi_shader.light_cull_shader);
@@ -4005,7 +4238,7 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 	}
 	bool use_hddagi = p_use_hddagi && hddagi.is_valid() && !hddagi->cascades.is_empty() &&
 			hddagi->voxel_bits_tex.is_valid() && hddagi->voxel_region_tex.is_valid() && hddagi->voxel_data.is_valid() &&
-			hddagi->lightprobe_specular_tex.is_valid() && hddagi->get_lightprobe_diffuse_texture().is_valid() &&
+			hddagi->dense_sh_data.is_valid() && hddagi->active_radiance_data.is_valid() && hddagi->active_slot_map_buffer.is_valid() &&
 			hddagi->voxel_page_table.is_valid();
 
 	uint32_t pipeline_specialization = 0;
@@ -4045,8 +4278,9 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 	RID hddagi_voxel_bits_texture = default_hddagi_voxel_bits_texture;
 	RID hddagi_voxel_region_texture = default_hddagi_voxel_region_texture;
 	RID hddagi_voxel_data = RendererRD::MeshStorage::get_singleton()->get_default_rd_storage_buffer();
-	RID hddagi_lightprobe_specular_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
-	RID hddagi_lightprobe_diffuse_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+	RID hddagi_dense_sh_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_BLACK);
+	RID hddagi_active_radiance_texture = texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_BLACK);
+	RID hddagi_active_slot_map = RendererRD::MeshStorage::get_singleton()->get_default_rd_storage_buffer();
 	Vector<RID> hddagi_occlusion_textures = { texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK), texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_3D_BLACK) };
 	Vector<RID> hddagi_occlusion_correction_textures = hddagi_occlusion_textures;
 	RID hddagi_voxel_pages = hddagi_voxel_data;
@@ -4055,8 +4289,9 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 		hddagi_voxel_bits_texture = hddagi->voxel_bits_tex;
 		hddagi_voxel_region_texture = hddagi->voxel_region_tex;
 		hddagi_voxel_data = hddagi->voxel_data;
-		hddagi_lightprobe_specular_texture = hddagi->lightprobe_specular_tex;
-		hddagi_lightprobe_diffuse_texture = hddagi->using_probe_filter ? hddagi->lightprobe_diffuse_filter_tex : hddagi->lightprobe_diffuse_tex;
+		hddagi_dense_sh_texture = hddagi->dense_sh_data;
+		hddagi_active_radiance_texture = hddagi->active_radiance_data;
+		hddagi_active_slot_map = hddagi->active_slot_map_buffer;
 		hddagi_occlusion_textures = hddagi->get_lightprobe_occlusion_textures();
 		hddagi_occlusion_correction_textures = { hddagi->occlusion_correction[0], hddagi->occlusion_correction[1] };
 		hddagi_voxel_pages = hddagi->voxel_page_table;
@@ -4077,8 +4312,6 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 1, hddagi_voxel_bits_texture),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 2, hddagi_voxel_region_texture),
 			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 3, hddagi_voxel_data),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 4, hddagi_lightprobe_specular_texture),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 5, hddagi_lightprobe_diffuse_texture),
 			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 6, hddagi_occlusion_textures),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 7, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
 			RD::Uniform(RD::UNIFORM_TYPE_SAMPLER, 8, RendererRD::MaterialStorage::get_singleton()->sampler_rd_get_default(RSE::CANVAS_ITEM_TEXTURE_FILTER_LINEAR_WITH_MIPMAPS, RSE::CANVAS_ITEM_TEXTURE_REPEAT_DISABLED)),
@@ -4097,8 +4330,11 @@ void GI::process_gi(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_use_hddag
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 20, p_render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT_U32, v, 0)),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 21, p_render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_REFLECTION_U32, v, 0)),
 			RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 22, p_render_buffers->get_texture_slice(RB_SCOPE_GI, RB_TEX_AMBIENT_REFLECTION_BLEND, v, 0)),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 23, use_hddagi ? hddagi->lightprobe_geometry_proximity_map : texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE)),
-			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 24, hddagi_occlusion_correction_textures)
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 23, texture_storage->texture_rd_get_default(RendererRD::TextureStorage::DEFAULT_RD_TEXTURE_2D_ARRAY_WHITE)),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 24, hddagi_occlusion_correction_textures),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 25, hddagi_dense_sh_texture),
+			RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 26, hddagi_active_radiance_texture),
+			RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 27, hddagi_active_slot_map)
 		};
 		RID uniform_set = UniformSetCacheRD::get_singleton()->get_cache_vec(shader.version_get_shader(shader_version, 0), 0, gi_uniforms);
 

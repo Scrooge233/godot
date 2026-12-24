@@ -31,6 +31,7 @@
 #pragma once
 
 #include "core/templates/local_vector.h"
+#include "core/templates/hash_map.h"
 #include "core/templates/rid_owner.h"
 #include "servers/rendering/environment/renderer_gi.h"
 #include "servers/rendering/renderer_compositor.h"
@@ -43,6 +44,7 @@
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_direct_light.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_filter.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_integrate.glsl.gen.h"
+#include "servers/rendering/renderer_rd/shaders/environment/hddagi_active_select.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_light_cull.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_preprocess.glsl.gen.h"
 #include "servers/rendering/renderer_rd/shaders/environment/hddagi_screen_probe.glsl.gen.h"
@@ -324,10 +326,6 @@ private:
 			PRE_PROCESS_LIGHT_SCROLL,
 			PRE_PROCESS_OCCLUSION,
 			PRE_PROCESS_OCCLUSION_FILTER,
-			PRE_PROCESS_LIGHTPROBE_SCROLL,
-			PRE_PROCESS_LIGHTPROBE_NEIGHBOURS,
-			PRE_PROCESS_LIGHTPROBE_GEOMETRY_PROXIMITY,
-			PRE_PROCESS_LIGHTPROBE_UPDATE_FRAMES,
 			PRE_PROCESS_MAX
 		};
 
@@ -427,6 +425,9 @@ private:
 
 			int32_t probe_axis_size[3];
 			uint32_t pad2;
+			uint32_t dense_probe_stride;
+			float probe_radius;
+			uint32_t pad3[2];
 		};
 
 		HddagiDebugProbesShaderRD debug_probes;
@@ -499,9 +500,9 @@ private:
 		RID direct_light_pipeline[DIRECT_LIGHT_MODE_MAX];
 
 		enum {
-			INTEGRATE_MODE_PROCESS,
-			INTEGRATE_MODE_FILTER,
 			INTEGRATE_MODE_CAMERA_VISIBILITY,
+			INTEGRATE_MODE_DENSE_SH,
+			INTEGRATE_MODE_ACTIVE_WP,
 			INTEGRATE_MODE_MAX
 		};
 
@@ -537,7 +538,12 @@ private:
 			float sky_irradiance_border_size[2];
 			int32_t global_frame;
 			uint32_t motion_accum; // Motion that happened since last update (bit 0 in X, bit 1 in Y, bit 2 in Z).
+			uint32_t dense_probe_stride;
+			uint32_t dense_rays_per_update;
+			uint32_t dense_updates_per_cascade;
+			uint32_t dense_history_max_weight;
 		};
+		static_assert(sizeof(IntegratePushConstant) == 128);
 
 		struct IntegrateCameraUBO {
 			float planes[6 * 4];
@@ -550,6 +556,21 @@ private:
 		RID integrate_pipeline[INTEGRATE_MODE_MAX];
 		RID integrate_default_sky_uniform_set;
 		RID integrate_lookup_buffer;
+
+		enum {
+			ACTIVE_SELECT_MODE_MARK,
+			ACTIVE_SELECT_MODE_COMPACT,
+			ACTIVE_SELECT_MODE_MATCH,
+			ACTIVE_SELECT_MODE_CLEANUP,
+			ACTIVE_SELECT_MODE_ASSIGN,
+			ACTIVE_SELECT_MODE_JOBS,
+			ACTIVE_SELECT_MODE_DENSE_JOBS,
+			ACTIVE_SELECT_MODE_MAX
+		};
+		HddagiActiveSelectShaderRD active_select;
+		RID active_select_shader;
+		RID active_select_shader_version[ACTIVE_SELECT_MODE_MAX];
+		RID active_select_pipeline[ACTIVE_SELECT_MODE_MAX];
 
 		enum ScreenProbeMode {
 			SCREEN_PROBE_MODE_SURFACE,
@@ -774,6 +795,7 @@ public:
 			MAX_DYNAMIC_LIGHTS = 128,
 			MAX_STATIC_LIGHTS = 1024,
 			LIGHTPROBE_OCT_SIZE = 5,
+			DENSE_SH_TEXELS = 10,
 			LIGHTPROBE_HISTORY_FRAMES = 2,
 			OCCLUSION_OCT_SIZE = 14,
 			OCCLUSION_SUBPIXELS = 4,
@@ -883,21 +905,49 @@ public:
 		RID light_source_emission_buffer_render;
 		RID light_process_dispatch_buffer_render;
 
-		RID lightprobe_specular_tex;
-		RID lightprobe_specular_data;
-		RID lightprobe_diffuse_data;
-		RID lightprobe_diffuse_tex;
-		RID lightprobe_ambient_tex;
-		RID lightprobe_diffuse_filter_data;
-		RID lightprobe_diffuse_filter_tex;
-		RID lightprobe_hit_cache_data;
-		RID lightprobe_hit_cache_version_data;
-		RID lightprobe_moving_average;
-		RID lightprobe_moving_average_history;
-		RID lightprobe_neighbour_visibility_map;
-		RID lightprobe_geometry_proximity_map;
 		RID lightprobe_camera_visibility_map;
-		RID lightprobe_process_frame; // Lower 28 bits: frame index. Upper 4 bits: full updates remaining after scrolling.
+		RID dense_sh_data;
+
+		struct ActiveProbeSlot {
+			Vector3i cell;
+			Vector3i world_cell;
+			uint32_t cascade = 0;
+			uint32_t last_update = 0;
+			uint32_t direction_cursor = 0;
+			bool valid = false;
+			bool initialized = false;
+		};
+		static const uint32_t ACTIVE_PROBE_CAPACITY = 16384;
+		static const uint32_t ACTIVE_PROBE_ATLAS_AXIS = 128;
+		static const uint32_t ACTIVE_PROBE_DIRECTIONAL_SIZE = 16;
+		RID active_radiance_data;
+		RID active_hit_cache_data;
+		RID active_hit_version_data;
+		RID active_positions_buffer;
+		RID active_slot_map_buffer;
+		RID active_select_flags_buffer;
+		RID active_select_keys_buffer;
+		RID active_select_states_buffer;
+		RID active_select_candidates_buffer;
+		RID active_select_candidate_count_buffer;
+		RID active_select_new_candidates_buffer;
+		RID active_select_new_count_buffer;
+		Vector<RID> active_job_buffers;
+		Vector<RID> dense_job_buffers;
+		Vector<ActiveProbeSlot> active_slots;
+		Vector<uint32_t> active_valid_slots;
+		Vector<uint32_t> active_valid_slot_indices;
+		Vector<uint32_t> active_free_slots;
+		HashMap<uint64_t, uint32_t> active_slot_lookup;
+		Vector<uint32_t> active_slot_map;
+		uint32_t active_probe_frame = 0;
+		uint32_t active_probe_cursor[8] = {};
+		uint32_t dense_probe_cursor[8] = {};
+		uint32_t active_rays_per_update = 16;
+		uint32_t active_updates_per_cascade = 64;
+		uint32_t active_history_max_weight = 4;
+		void update_active_probe_selection(const Transform3D &p_cam_transform, const Projection *p_projections, uint32_t p_view_count);
+		void update_active_probe_selection_gpu(uint32_t p_view_count);
 
 		Vector<RID> lightprobe_camera_buffers;
 
@@ -915,6 +965,10 @@ public:
 		uint32_t probe_frame = 0;
 		uint32_t frames_to_converge = 6;
 		bool probe_history_ema = false;
+		uint32_t dense_probe_stride = 4;
+		uint32_t dense_rays_per_update = 4;
+		uint32_t dense_updates_per_cascade = 64;
+		uint32_t dense_history_max_weight = 16;
 
 		bool using_probe_filter = true;
 		bool using_reflection_filter = true;
@@ -925,6 +979,7 @@ public:
 
 		RID cascades_ubo;
 		RID debug_probes_scene_data_ubo;
+		RID debug_probes_state_buffer;
 
 		float bounce_feedback = 0.5;
 		bool reads_sky = true;
@@ -972,18 +1027,6 @@ public:
 		void debug_draw(Ref<RenderSceneBuffersRD> p_render_buffers, const Projection *p_projections, const Vector3 *p_eye_offsets, const Transform3D &p_transform);
 		void debug_probes(RID p_framebuffer, uint32_t p_view_count, const Projection *p_camera_with_transforms);
 		void debug_screen_probes(Ref<RenderSceneBuffersRD> p_render_buffers, bool p_show_coverage);
-
-		RID get_lightprobe_diffuse_texture() {
-			if (using_probe_filter) {
-				return lightprobe_diffuse_filter_tex;
-			} else {
-				return lightprobe_diffuse_tex;
-			}
-		}
-
-		RID get_lightprobe_specular_texture() {
-			return lightprobe_specular_tex;
-		}
 
 		Vector<RID> get_lightprobe_occlusion_textures() {
 			Vector<RID> ret = { occlusion_tex[0], occlusion_tex[1] };

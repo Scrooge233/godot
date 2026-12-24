@@ -25,70 +25,139 @@
 
 #define MAX_CASCADES 8
 
-#ifdef MODE_PROCESS
-
-layout(local_size_x = LIGHTPROBE_OCT_SIZE, local_size_y = LIGHTPROBE_OCT_SIZE, local_size_z = 1) in;
-
-#define TRACE_SUBPIXEL
-
+#if defined(MODE_DENSE_SH) || defined(MODE_ACTIVE_WP)
 layout(rg32ui, set = 0, binding = 1) uniform restrict readonly uimage3D voxel_cascades;
 layout(r8ui, set = 0, binding = 2) uniform restrict readonly uimage3D voxel_region_cascades;
-
 #define HDDAGI_DATA_BINDING 3
 #define HDDAGI_PAGE_BINDING 18
 #include "hddagi_voxel_pages_inc.glsl"
-layout(set = 0, binding = 4) uniform sampler linear_sampler;
-layout(r32ui, set = 0, binding = 5) uniform restrict uimage2DArray lightprobe_texture_data;
-layout(r32ui, set = 0, binding = 6) uniform restrict writeonly uimage2DArray lightprobe_diffuse_data;
-layout(rgba16f, set = 0, binding = 7) uniform restrict writeonly image2DArray lightprobe_ambient_tex;
-layout(r32ui, set = 0, binding = 8) uniform restrict uimage2DArray ray_hit_cache;
-layout(r16ui, set = 0, binding = 9) uniform restrict uimage2DArray ray_hit_cache_version;
-layout(r16ui, set = 0, binding = 10) uniform restrict uimage3D region_versions;
-layout(r32ui, set = 0, binding = 11) uniform restrict uimage2DArray lightprobe_moving_average_history;
-layout(r32ui, set = 0, binding = 12) uniform restrict uimage2DArray lightprobe_moving_average;
-layout(r32ui, set = 0, binding = 14) uniform restrict uimage2DArray lightprobe_update_frames;
-layout(r8, set = 0, binding = 15) uniform restrict readonly image2DArray lightprobe_geometry_proximity;
-layout(r8, set = 0, binding = 16) uniform restrict readonly image2DArray lightprobe_camera_visibility;
-shared uint probe_lighting_changed;
-
-#ifdef USE_RADIANCE_OCTMAP_ARRAY
-layout(set = 1, binding = 0) uniform texture2DArray sky_irradiance;
-#else
-layout(set = 1, binding = 0) uniform texture2D sky_irradiance;
 #endif
-layout(set = 1, binding = 1) uniform sampler linear_sampler_mipmaps;
 
-#define SKY_FLAGS_MODE_COLOR 0x01
-#define SKY_FLAGS_MODE_SKY 0x02
-#define SKY_FLAGS_ORIENTATION_SIGN 0x04
+#ifdef MODE_DENSE_SH
 
-struct CascadeData {
-	vec3 offset; //offset of (0,0,0) in world coordinates
-	float to_cell; // 1/bounds * grid_size
+layout(local_size_x = 4, local_size_y = 1, local_size_z = 1) in;
+
+layout(rgba16f, set = 0, binding = 5) uniform restrict image2DArray dense_sh_data;
+layout(set = 0, binding = 6, std430) readonly restrict buffer DenseActiveSlots {
+	uint data[];
+}
+dense_active_slots;
+layout(set = 0, binding = 7, std430) readonly restrict buffer DenseJobs {
+	uint data[];
+}
+dense_jobs;
+
+struct DenseCascadeData {
+	vec3 offset;
+	float to_cell;
 	ivec3 region_world_offset;
 	uint pad;
 	vec4 pad2;
 };
 
-layout(set = 0, binding = 13, std140) uniform Cascades {
-	CascadeData data[MAX_CASCADES];
+layout(set = 0, binding = 13, std140) uniform DenseCascades {
+	DenseCascadeData data[MAX_CASCADES];
 	vec4 rigid_min;
 	vec4 rigid_max;
 }
 cascades;
 
-// MODE_PROCESS
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 1, binding = 0) uniform texture2DArray dense_sky_irradiance;
+#else
+layout(set = 1, binding = 0) uniform texture2D dense_sky_irradiance;
+#endif
+layout(set = 1, binding = 1) uniform sampler dense_sky_sampler;
+
+#define SKY_FLAGS_MODE_COLOR 0x01
+#define SKY_FLAGS_MODE_SKY 0x02
+#define SKY_FLAGS_ORIENTATION_SIGN 0x04
+#define DENSE_SH_COEFFICIENTS 9
+#define DENSE_SH_TEXELS 10
+shared vec3 dense_shared_samples[4][DENSE_SH_COEFFICIENTS];
+
 #endif
 
-#ifdef MODE_FILTER
+#ifdef MODE_ACTIVE_WP
 
-layout(local_size_x = LIGHTPROBE_OCT_SIZE, local_size_y = LIGHTPROBE_OCT_SIZE, local_size_z = 1) in;
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(r32ui, set = 0, binding = 1) uniform restrict readonly uimage2DArray lightprobe_src_diffuse_data;
-layout(r32ui, set = 0, binding = 2) uniform restrict writeonly uimage2DArray lightprobe_dst_diffuse_data;
-layout(r32ui, set = 0, binding = 3) uniform restrict readonly uimage2DArray lightprobe_neighbours;
-layout(r8, set = 0, binding = 4) uniform restrict readonly image2DArray lightprobe_geometry_proximity;
-layout(r8, set = 0, binding = 5) uniform restrict readonly image2DArray lightprobe_camera_visibility;
+layout(set = 0, binding = 4, std430) readonly restrict buffer ActiveJobs {
+	uint data[];
+}
+active_jobs;
+layout(set = 0, binding = 5, std430) readonly restrict buffer ActivePositions {
+	ivec4 data[];
+}
+active_positions;
+layout(rgba16f, set = 0, binding = 6) uniform restrict image2D active_radiance;
+layout(r32ui, set = 0, binding = 7) uniform restrict uimage2D active_hit_cache;
+layout(r16ui, set = 0, binding = 8) uniform restrict uimage2D active_hit_version;
+layout(set = 0, binding = 9) uniform texture2DArray active_dense_sh;
+layout(r16ui, set = 0, binding = 10) uniform restrict readonly uimage3D active_region_versions;
+layout(set = 0, binding = 11) uniform sampler active_sampler;
+layout(rgba16f, set = 0, binding = 12) uniform restrict image2DArray dense_sh_data;
+
+struct ActiveCascadeData {
+	vec3 offset;
+	float to_cell;
+	ivec3 region_world_offset;
+	uint pad;
+	vec4 pad2;
+};
+layout(set = 0, binding = 13, std140) uniform ActiveCascades {
+	ActiveCascadeData data[MAX_CASCADES];
+	vec4 rigid_min;
+	vec4 rigid_max;
+}
+cascades;
+
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+layout(set = 1, binding = 0) uniform texture2DArray active_sky_irradiance;
+#else
+layout(set = 1, binding = 0) uniform texture2D active_sky_irradiance;
+#endif
+
+layout(set = 1, binding = 1) uniform sampler active_sky_sampler;
+
+#define SKY_FLAGS_MODE_COLOR 0x01
+#define SKY_FLAGS_MODE_SKY 0x02
+#define SKY_FLAGS_ORIENTATION_SIGN 0x04
+#define ACTIVE_DIRECTIONAL_SIZE 16
+#define DENSE_SH_TEXELS 10
+shared vec3 active_sh_samples[64][9];
+
+vec3 active_octahedron_decode(vec2 f) {
+	f = f * 2.0 - 1.0;
+	vec3 n = vec3(f.x, f.y, 1.0 - abs(f.x) - abs(f.y));
+	float t = clamp(-n.z, 0.0, 1.0);
+	n.x += n.x >= 0.0 ? -t : t;
+	n.y += n.y >= 0.0 ? -t : t;
+	return normalize(n);
+}
+
+ivec2 active_direction_bin(uint index, uint slot) {
+	// Reverse Morton order: every group of 16 covers a stratified 4x4 grid.
+	uint code = (index & 255u) ^ ((slot * 17u) & 255u);
+	uint x = ((code & 1u) << 3u) | (code & 4u) | ((code & 16u) >> 3u) | ((code & 64u) >> 6u);
+	uint y = ((code & 2u) << 2u) | ((code & 8u) >> 1u) | ((code & 32u) >> 4u) | ((code & 128u) >> 7u);
+	return ivec2(x, y);
+}
+
+vec3 active_dense_sh_radiance(ivec4 position, vec3 direction, ivec3 dense_axis) {
+	ivec3 tile = position.xyz;
+	ivec2 base = ivec2(tile.x * DENSE_SH_TEXELS, tile.y + tile.z * dense_axis.y);
+	float x = direction.x;
+	float y = direction.y;
+	float z = direction.z;
+	float basis[9] = float[9](0.2820947918, 0.4886025119 * y, 0.4886025119 * z, 0.4886025119 * x, 1.0925484306 * x * y, 1.0925484306 * y * z, 0.3153915653 * (3.0 * z * z - 1.0), 1.0925484306 * x * z, 0.5462742153 * (x * x - y * y));
+	vec3 result = vec3(0.0);
+	for (int i = 0; i < 9; i++) {
+		vec3 coefficient = texelFetch(sampler2DArray(active_dense_sh, active_sampler), ivec3(base + ivec2(i, 0), position.w), 0).rgb;
+		result += coefficient * basis[i];
+	}
+	return max(result, vec3(0.0));
+}
 
 #endif
 
@@ -135,8 +204,17 @@ layout(push_constant, std430) uniform Params {
 	vec2 sky_irradiance_border_size;
 	int global_frame;
 	uint motion_accum; // Motion that happened since last update (bit 0 in X, bit 1 in Y, bit 2 in Z).
+	uint dense_probe_stride;
+	uint dense_rays_per_update;
+	uint dense_updates_per_cascade;
+	uint dense_history_max_weight;
 }
 params;
+
+#if defined(MODE_DENSE_SH) || defined(MODE_ACTIVE_WP)
+#define HDDAGI_TRACE_PROBES
+#include "hddagi_trace_inc.glsl"
+#endif
 
 uvec3 hash3(uvec3 x) {
 	x = ((x >> 16) ^ x) * 0x45d9f3b;
@@ -150,6 +228,10 @@ uint hash(uint x) {
 	x = ((x >> 16) ^ x) * 0x45d9f3b;
 	x = (x >> 16) ^ x;
 	return x;
+}
+
+float dense_uint_to_unit(uint value) {
+	return float(value & 0x00FFFFFFu) / 16777216.0;
 }
 
 vec3 octahedron_decode(vec2 f) {
@@ -177,440 +259,228 @@ uvec3 rgbe_decode_fp(uint p_rgbe, int p_fp_bits) {
 	return rgbe.rgb;
 }
 
-#ifdef MODE_PROCESS
-
-#define HDDAGI_TRACE_PROBES
-#include "hddagi_trace_inc.glsl"
-
-#if LIGHTPROBE_OCT_SIZE == 4
-const uint neighbour_max_weights = 8;
-#endif
-
-#if LIGHTPROBE_OCT_SIZE == 5
-const uint neighbour_max_weights = 15;
-#endif
-
-#if LIGHTPROBE_OCT_SIZE == 6
-const uint neighbour_max_weights = 18;
-#endif
-
-// An SSBO avoids per-invocation lookup tables on D3D12.
-layout(set = 0, binding = 17, std430) readonly restrict buffer ProbeLookupData {
-	uint neighbour_weights[LIGHTPROBE_OCT_SIZE * LIGHTPROBE_OCT_SIZE * neighbour_max_weights];
-	uint wrap_neighbours[(LIGHTPROBE_OCT_SIZE + 2) * (LIGHTPROBE_OCT_SIZE + 2)];
-}
-probe_lookup;
-
-shared uvec3 neighbours_accum[LIGHTPROBE_OCT_SIZE * LIGHTPROBE_OCT_SIZE];
-shared vec3 neighbors[LIGHTPROBE_OCT_SIZE * LIGHTPROBE_OCT_SIZE];
-shared uvec3 ambient_accum;
-
-// MODE_PROCESS
-#endif
-
-#if defined(MODE_PROCESS) || defined(MODE_FILTER)
-void store_probe_texel(ivec3 pos, uvec2 light) {
-#ifdef MODE_PROCESS
-	imageStore(lightprobe_texture_data, pos, uvec4(light.y));
-	imageStore(lightprobe_diffuse_data, pos, uvec4(light.x));
-#else
-	imageStore(lightprobe_dst_diffuse_data, pos, uvec4(light.x));
-#endif
-}
-
-void store_probe_tile(ivec3 origin, ivec2 texel, uvec2 light) {
-	const int last = LIGHTPROBE_OCT_SIZE - 1;
-	store_probe_texel(origin + ivec3(texel, 0), light);
-	bvec2 edge = equal(min(texel, last - texel), ivec2(0));
-	ivec2 border = mix(ivec2(-1), ivec2(LIGHTPROBE_OCT_SIZE), greaterThan(texel, ivec2(0)));
-	if (edge.x) {
-		store_probe_texel(origin + ivec3(border.x, last - texel.y, 0), light);
-	}
-	if (edge.y) {
-		store_probe_texel(origin + ivec3(last - texel.x, border.y, 0), light);
-	}
-	if (all(edge)) {
-		store_probe_texel(origin + ivec3(last - border, 0), light);
-	}
-}
-#endif
-
-#define FRAME_MASK 0x0FFFFFFF
-#define FORCE_UPDATE_MASK 0xF0000000
-#define FORCE_UPDATE_SHIFT 28
-
 void main() {
-#ifdef MODE_PROCESS
-
-	ivec2 pos = ivec2(gl_WorkGroupID.xy);
-	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy);
-	uint probe_index = gl_LocalInvocationID.x + gl_LocalInvocationID.y * LIGHTPROBE_OCT_SIZE;
-
-	ivec3 probe_cell;
-	probe_cell.x = pos.x;
-	probe_cell.y = pos.y % params.probe_axis_size.y;
-	probe_cell.z = pos.y / params.probe_axis_size.y;
-
-	ivec3 probe_world_pos = params.world_offset + probe_cell;
-
-	ivec3 probe_scroll_pos = hddagi_wrap_probe(probe_world_pos, params.probe_axis_size);
-	ivec3 probe_texture_pos = ivec3((probe_scroll_pos.xy + ivec2(0, probe_scroll_pos.z * params.probe_axis_size.y)), params.cascade);
-
-	uint frame = imageLoad(lightprobe_update_frames, probe_texture_pos).r;
-	uint forced_update = frame >> FORCE_UPDATE_SHIFT;
-	ivec3 parity = probe_world_pos & 1;
-	int frame_offset = parity.x | (parity.y << 1) | (parity.z << 2);
-	bool scheduled = (params.global_frame + frame_offset) % params.inactive_update_frames == 0;
-	if (forced_update == 0u && !scheduled &&
-			(imageLoad(lightprobe_geometry_proximity, probe_texture_pos).r <= 0.5 || imageLoad(lightprobe_camera_visibility, probe_texture_pos).r <= 0.5)) {
+#ifdef MODE_ACTIVE_WP
+	uint raw_job = active_jobs.data[gl_WorkGroupID.x];
+	if (raw_job == 0xFFFFFFFFu) {
 		return;
 	}
-	int probe_history_index = int(frame & FRAME_MASK) % params.history_size;
-	neighbours_accum[probe_index] = uvec3(0);
-	if (probe_index == 0u) {
-		probe_lighting_changed = 0u;
-		ambient_accum = uvec3(0);
-	}
+	uint slot = raw_job & 0x3FFFu;
+	uint direction_offset = (raw_job >> 16u) & 255u;
+	bool initialize = (raw_job & 0x80000000u) != 0u;
+	ivec4 active_position = active_positions.data[slot];
+	int cascade = active_position.w;
+	uint slot_x = slot & 127u;
+	uint slot_y = slot >> 7u;
+	ivec2 atlas_base = ivec2(slot_x * ACTIVE_DIRECTIONAL_SIZE, slot_y * ACTIVE_DIRECTIONAL_SIZE);
 
-	vec3 light;
-	ivec3 cache_texture_pos;
-	vec3 ray_dir;
-	vec2 sample_ofs;
-	vec3 ray_pos;
-	bool hit;
-	ivec3 hit_cell;
-	int hit_cascade;
-	bool cache_valid;
-	vec3 cache_invalidated_debug;
-	uint cache_entry;
-
-	float probe_cell_size = float(params.grid_size.x) / float(params.probe_axis_size.x - 1) / cascades.data[params.cascade].to_cell;
-
-	ray_pos = cascades.data[params.cascade].offset + vec3(probe_cell) * probe_cell_size;
-
-	// Ensure a unique hash that includes the probe world position, the local octahedron pixel, and the history frame index
-	uvec3 h3 = hash3(uvec3((uvec3(probe_world_pos) * LIGHTPROBE_OCT_SIZE * LIGHTPROBE_OCT_SIZE + uvec3(probe_index)) * uvec3(params.history_size) + uvec3(probe_history_index)));
-	uint h = (h3.x ^ h3.y) ^ h3.z;
-	sample_ofs = vec2(ivec2(h >> 16, h & 0xFFFF)) / vec2(0xFFFF);
-	ray_dir = octahedron_decode((vec2(local_pos) + sample_ofs) / vec2(LIGHTPROBE_OCT_SIZE));
-
-	ray_dir.y *= params.y_mult;
-	ray_dir = normalize(ray_dir);
-
-	float bias = params.ray_bias;
-	vec3 abs_ray_dir = abs(ray_dir);
-	ray_pos += ray_dir * 1.0 / max(abs_ray_dir.x, max(abs_ray_dir.y, abs_ray_dir.z)) * bias / cascades.data[params.cascade].to_cell;
-
-	cache_texture_pos = ivec3(probe_texture_pos.xy * LIGHTPROBE_OCT_SIZE + local_pos, probe_texture_pos.z * params.history_size + probe_history_index);
-	cache_entry = imageLoad(ray_hit_cache, cache_texture_pos).r;
-
-	cache_valid = bool(cache_entry & CACHE_IS_VALID);
-
-	cache_invalidated_debug = vec3(0.0);
-
-	if (cache_valid) {
-		hit = bool(cache_entry & CACHE_IS_HIT);
-		uvec4 uhit = (uvec4(cache_entry) >> uvec4(0, 8, 16, 24)) & uvec4(0xFF, 0xFF, 0xFF, 0x7);
-		hit_cell = ivec3(uhit.xyz);
-		hit_cascade = int(uhit.w);
-		uint axis = (cache_entry >> 27) & 0x3;
-		if (bool((1 << axis) & params.motion_accum)) {
-			// There was motion in this axis, cache is no longer valid.
-			cache_valid = false;
-			cache_invalidated_debug = vec3(0, 0, 4.0);
-		} else if (hit) {
-			// Check if the region pointed to is still valid.
-			uint version = imageLoad(ray_hit_cache_version, cache_texture_pos).r;
-			uint region_version = imageLoad(region_versions, (hit_cell / REGION_SIZE) + ivec3(0, hit_cascade * (params.grid_size.y / REGION_SIZE), 0)).r;
-
-			if (region_version != version) {
-				cache_valid = false;
-				cache_invalidated_debug = (hit_cascade == params.cascade) ? vec3(0.0, 4.00, 0.0) : vec3(4.0, 0, 0.0);
-			}
+	if (initialize && gl_LocalInvocationIndex == 0u) {
+		for (uint direction_index = 0u; direction_index < ACTIVE_DIRECTIONAL_SIZE * ACTIVE_DIRECTIONAL_SIZE; direction_index++) {
+			ivec2 direction_bin = ivec2(direction_index & (ACTIVE_DIRECTIONAL_SIZE - 1u), direction_index >> 4u);
+			vec3 direction = active_octahedron_decode((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
+			ivec3 dense_probe = hddagi_wrap_probe(params.world_offset + active_position.xyz, params.grid_size / int(params.dense_probe_stride) + ivec3(1));
+			imageStore(active_radiance, atlas_base + direction_bin, vec4(active_dense_sh_radiance(ivec4(dense_probe, active_position.w), direction, params.grid_size / int(params.dense_probe_stride) + ivec3(1)), 0.0));
+			imageStore(active_hit_cache, atlas_base + direction_bin, uvec4(0u));
+			imageStore(active_hit_version, atlas_base + direction_bin, uvec4(0u));
 		}
 	}
+	barrier();
+	if (gl_LocalInvocationIndex < params.dense_rays_per_update) {
+		ivec2 direction_bin = active_direction_bin(direction_offset + gl_LocalInvocationIndex, slot);
+		vec3 ray_dir = active_octahedron_decode((vec2(direction_bin) + 0.5) / float(ACTIVE_DIRECTIONAL_SIZE));
+		ray_dir.y *= params.y_mult;
+		ray_dir = normalize(ray_dir);
+		vec3 ray_pos = cascades.data[cascade].offset + vec3(active_position.xyz * int(params.dense_probe_stride)) / cascades.data[cascade].to_cell;
+		vec3 abs_ray_dir = abs(ray_dir);
+		ray_pos += ray_dir / max(abs_ray_dir.x, max(abs_ray_dir.y, abs_ray_dir.z)) * params.ray_bias / cascades.data[cascade].to_cell;
 
-	if (cache_valid && cascades.rigid_min.w != 0.0) {
-		vec3 inv_dir = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(ray_dir, vec3(0.0))) / max(abs(ray_dir), vec3(1e-8));
-		vec3 t0 = (cascades.rigid_min.xyz - ray_pos) * inv_dir;
-		vec3 t1 = (cascades.rigid_max.xyz - ray_pos) * inv_dir;
-		vec3 near_t = min(t0, t1);
-		vec3 far_t = max(t0, t1);
-		float entry = max(0.0, max(near_t.x, max(near_t.y, near_t.z)));
-		if (entry <= min(far_t.x, min(far_t.y, far_t.z))) {
+		ivec2 atlas_position = atlas_base + direction_bin;
+		uint cache_entry = imageLoad(active_hit_cache, atlas_position).r;
+		bool cache_valid = (cache_entry & CACHE_IS_VALID) != 0u;
+		bool hit = (cache_entry & CACHE_IS_HIT) != 0u;
+		ivec3 hit_cell = ivec3((uvec3(cache_entry) >> uvec3(0u, 8u, 16u)) & uvec3(0xFFu));
+		int hit_cascade = int((cache_entry >> 24u) & 7u);
+		if (cache_valid && hit) {
+			uint version = imageLoad(active_hit_version, atlas_position).r;
+			uint region_version = imageLoad(active_region_versions, (hit_cell / REGION_SIZE) + ivec3(0, hit_cascade * (params.grid_size.y / REGION_SIZE), 0)).r;
+			cache_valid = version == region_version;
+		}
+		if (!cache_valid) {
+			ivec3 hit_face;
+			bool traced_hit = trace_ray_hdda(ray_pos, ray_dir, cascade, hit_cell, hit_face, hit_cascade);
+			hit = traced_hit;
+			cache_entry = CACHE_IS_VALID;
 			if (hit) {
-				ivec3 local_cell = (hit_cell - cascades.data[hit_cascade].region_world_offset * REGION_SIZE) & (params.grid_size - 1);
-				float cell_size = 1.0 / cascades.data[hit_cascade].to_cell;
-				vec3 endpoint = cascades.data[hit_cascade].offset + (vec3(local_cell) + 0.5) * cell_size;
-				cache_valid = dot(endpoint - ray_pos, ray_dir) + 2.0 * cell_size < entry;
+				hit_cell += hit_face;
+				ivec3 region_offset = cascades.data[hit_cascade].region_world_offset * REGION_SIZE;
+				hit_cell = (hit_cell + region_offset) & (params.grid_size - 1);
+				cache_entry |= CACHE_IS_HIT | ((uint(hit_cell.x) & 0xFFu) << 0u) | ((uint(hit_cell.y) & 0xFFu) << 8u) | ((uint(hit_cell.z) & 0xFFu) << 16u) | (uint(hit_cascade) << 24u);
+				uint region_version = imageLoad(active_region_versions, (hit_cell / REGION_SIZE) + ivec3(0, hit_cascade * (params.grid_size.y / REGION_SIZE), 0)).r;
+				imageStore(active_hit_version, atlas_position, uvec4(region_version));
 			} else {
-				cache_valid = false;
+				imageStore(active_hit_version, atlas_position, uvec4(0u));
 			}
+			imageStore(active_hit_cache, atlas_position, uvec4(cache_entry));
+		}
+
+		vec3 radiance = vec3(0.0);
+		if (hit) {
+			ivec3 read_cell = hit_cell;
+			read_cell.y += params.grid_size.y * hit_cascade;
+			radiance = hddagi_read_light(read_cell);
+		} else if (bool(params.sky_flags & SKY_FLAGS_MODE_COLOR)) {
+			radiance = params.sky_color_or_orientation * params.sky_energy;
+		} else if (bool(params.sky_flags & SKY_FLAGS_MODE_SKY)) {
+			float sky_sign = bool(params.sky_flags & SKY_FLAGS_ORIENTATION_SIGN) ? 1.0 : -1.0;
+			vec4 sky_quat = vec4(params.sky_color_or_orientation, sky_sign * sqrt(1.0 - dot(params.sky_color_or_orientation, params.sky_color_or_orientation)));
+			vec3 sky_direction = cross(sky_quat.xyz, ray_dir);
+			sky_direction = ray_dir + ((sky_direction * sky_quat.w) + cross(sky_quat.xyz, sky_direction)) * 2.0;
+#ifdef USE_RADIANCE_OCTMAP_ARRAY
+			radiance = textureLod(sampler2DArray(active_sky_irradiance, active_sky_sampler), vec3(vec3_to_oct_with_border(sky_direction, params.sky_irradiance_border_size), 0.0), 2.0).rgb * params.sky_energy;
+#else
+			radiance = textureLod(sampler2D(active_sky_irradiance, active_sky_sampler), vec3_to_oct_with_border(sky_direction, params.sky_irradiance_border_size), 2.0).rgb * params.sky_energy;
+#endif
+		}
+		vec4 previous_radiance = imageLoad(active_radiance, atlas_position);
+		float previous_weight = clamp(previous_radiance.a, 0.0, float(params.pad));
+		float current_weight = min(previous_weight + 1.0, float(params.pad));
+		float response = 1.0 / max(current_weight, 1.0);
+		vec3 filtered_radiance = mix(previous_radiance.rgb, max(radiance, vec3(0.0)), response);
+		imageStore(active_radiance, atlas_position, vec4(filtered_radiance, current_weight));
+
+		float x = ray_dir.x;
+		float y = ray_dir.y;
+		float z = ray_dir.z;
+		float basis[9] = float[9](0.2820947918, 0.4886025119 * y, 0.4886025119 * z, 0.4886025119 * x, 1.0925484306 * x * y, 1.0925484306 * y * z, 0.3153915653 * (3.0 * z * z - 1.0), 1.0925484306 * x * z, 0.5462742153 * (x * x - y * y));
+		float oct_jacobian = pow(abs(x) + abs(y) + abs(z), 3.0);
+		for (int coefficient = 0; coefficient < 9; coefficient++) {
+			// Update only this direction bin. The octahedral bin's solid angle is
+			// 4 * Jacobian / (N * N), so unvisited bins leave Dense SH unchanged.
+			active_sh_samples[gl_LocalInvocationIndex][coefficient] = (filtered_radiance - previous_radiance.rgb) * basis[coefficient] * (4.0 * oct_jacobian / float(ACTIVE_DIRECTIONAL_SIZE * ACTIVE_DIRECTIONAL_SIZE));
 		}
 	}
+	barrier();
+	if (gl_LocalInvocationIndex == 0u) {
+		ivec3 dense_axis = params.grid_size / int(params.dense_probe_stride) + ivec3(1);
+		ivec3 dense_probe = hddagi_wrap_probe(params.world_offset + active_position.xyz, dense_axis);
+		ivec3 dense_texel = ivec3(dense_probe.x * DENSE_SH_TEXELS, dense_probe.y + dense_probe.z * dense_axis.y, cascade);
+		for (int coefficient = 0; coefficient < 9; coefficient++) {
+			vec3 previous = imageLoad(dense_sh_data, dense_texel + ivec3(coefficient, 0, 0)).rgb;
+			vec3 delta = vec3(0.0);
+			for (uint sample_index = 0u; sample_index < min(params.dense_rays_per_update, 64u); sample_index++) {
+				delta += active_sh_samples[sample_index][coefficient];
+			}
+			imageStore(dense_sh_data, dense_texel + ivec3(coefficient, 0, 0), vec4(clamp(previous + delta, vec3(-65504.0), vec3(65504.0)), 1.0));
+		}
+	}
+	return;
+#endif
 
-	if (!cache_valid) {
+#ifdef MODE_DENSE_SH
+	uint lane = gl_LocalInvocationIndex;
+	uint dense_axis_x = uint(params.probe_axis_size.x);
+	uint dense_axis_y = uint(params.probe_axis_size.y);
+	uint dense_axis_z = uint(params.probe_axis_size.z);
+	uint dense_probe_count = dense_axis_x * dense_axis_y * dense_axis_z;
+	uint job = gl_WorkGroupID.x;
+	if (job >= uint(params.dense_updates_per_cascade) || dense_probe_count == 0u) {
+		return;
+	}
+	uint probe_index = dense_jobs.data[job];
+	if (probe_index == 0xFFFFFFFFu || probe_index >= dense_probe_count) {
+		return;
+	}
+	ivec3 probe_cell = ivec3(probe_index % dense_axis_x, (probe_index / dense_axis_x) % dense_axis_y, probe_index / (dense_axis_x * dense_axis_y));
+	ivec3 probe_world = params.world_offset + probe_cell;
+	uint active_index = uint(params.cascade) * dense_probe_count + probe_index;
+	if (dense_active_slots.data[active_index] != 0xFFFFFFFFu) {
+		return;
+	}
+	ivec3 probe_scroll = hddagi_wrap_probe(probe_world, params.probe_axis_size);
+	ivec3 dense_texel = ivec3(probe_scroll.x * DENSE_SH_TEXELS, probe_scroll.y + probe_scroll.z * int(dense_axis_y), params.cascade);
+
+	vec3 probe_cell_size = vec3(params.grid_size) / vec3(params.probe_axis_size - ivec3(1)) / cascades.data[params.cascade].to_cell;
+	vec3 ray_pos = cascades.data[params.cascade].offset + vec3(probe_cell) * probe_cell_size;
+	vec3 sh_sample[DENSE_SH_COEFFICIENTS];
+	for (uint coefficient = 0u; coefficient < DENSE_SH_COEFFICIENTS; coefficient++) {
+		sh_sample[coefficient] = vec3(0.0);
+	}
+
+	if (lane < min(params.dense_rays_per_update, 4u)) {
+		uvec3 random = hash3(uvec3(probe_world) ^ uvec3(uint(params.global_frame) * 4u + lane, lane * 7919u, uint(params.global_frame)));
+		float u = dense_uint_to_unit(random.x);
+		float v = dense_uint_to_unit(random.y);
+		float z = 1.0 - 2.0 * u;
+		float phi = 6.283185307179586 * v;
+		float radial = sqrt(max(0.0, 1.0 - z * z));
+		vec3 ray_dir = vec3(radial * cos(phi), radial * sin(phi), z);
+		ray_dir.y *= params.y_mult;
+		ray_dir = normalize(ray_dir);
+		vec3 abs_ray_dir = abs(ray_dir);
+		ray_pos += ray_dir / max(abs_ray_dir.x, max(abs_ray_dir.y, abs_ray_dir.z)) * params.ray_bias / cascades.data[params.cascade].to_cell;
+
+		ivec3 hit_cell;
 		ivec3 hit_face;
-		hit = trace_ray_hdda(ray_pos, ray_dir, params.cascade, hit_cell, hit_face, hit_cascade);
+		int hit_cascade;
+		bool hit = trace_ray_hdda(ray_pos, ray_dir, params.cascade, hit_cell, hit_face, hit_cascade);
+		vec3 radiance = vec3(0.0);
 		if (hit) {
 			hit_cell += hit_face;
-
-			ivec3 reg_cell_offset = cascades.data[hit_cascade].region_world_offset * REGION_SIZE;
-			hit_cell = (hit_cell + reg_cell_offset) & (params.grid_size - 1); // Read from wrapped world coordinates
-		}
-	}
-
-	if (hit) {
-		ivec3 spos = hit_cell;
-		spos.y += hit_cascade * params.grid_size.y;
-		light = hddagi_read_light(spos);
-	} else if (bool(params.sky_flags & SKY_FLAGS_MODE_SKY)) {
-		// Reconstruct sky orientation as a quaternion and rotate the ray before sampling.
-		float sky_sign = bool(params.sky_flags & SKY_FLAGS_ORIENTATION_SIGN) ? 1.0 : -1.0;
-		vec4 sky_quat = vec4(params.sky_color_or_orientation, sky_sign * sqrt(1.0 - dot(params.sky_color_or_orientation, params.sky_color_or_orientation)));
-		vec3 sky_dir = cross(sky_quat.xyz, ray_dir);
-		sky_dir = ray_dir + ((sky_dir * sky_quat.w) + cross(sky_quat.xyz, sky_dir)) * 2.0;
+			ivec3 region_offset = cascades.data[hit_cascade].region_world_offset * REGION_SIZE;
+			ivec3 read_cell = (hit_cell + region_offset) & (params.grid_size - 1);
+			read_cell.y += params.grid_size.y * hit_cascade;
+			radiance = hddagi_read_light(read_cell);
+		} else if (bool(params.sky_flags & SKY_FLAGS_MODE_COLOR)) {
+			radiance = params.sky_color_or_orientation * params.sky_energy;
+		} else if (bool(params.sky_flags & SKY_FLAGS_MODE_SKY)) {
+			float sky_sign = bool(params.sky_flags & SKY_FLAGS_ORIENTATION_SIGN) ? 1.0 : -1.0;
+			vec4 sky_quat = vec4(params.sky_color_or_orientation, sky_sign * sqrt(1.0 - dot(params.sky_color_or_orientation, params.sky_color_or_orientation)));
+			vec3 sky_dir = cross(sky_quat.xyz, ray_dir);
+			sky_dir = ray_dir + ((sky_dir * sky_quat.w) + cross(sky_quat.xyz, sky_dir)) * 2.0;
 #ifdef USE_RADIANCE_OCTMAP_ARRAY
-		light = textureLod(sampler2DArray(sky_irradiance, linear_sampler_mipmaps), vec3(vec3_to_oct_with_border(sky_dir, params.sky_irradiance_border_size), 0.0), 2.0).rgb; // Use second mipmap because we don't usually throw a lot of rays, so this compensates.
+			radiance = textureLod(sampler2DArray(dense_sky_irradiance, dense_sky_sampler), vec3(vec3_to_oct_with_border(sky_dir, params.sky_irradiance_border_size), 0.0), 2.0).rgb * params.sky_energy;
 #else
-		light = textureLod(sampler2D(sky_irradiance, linear_sampler_mipmaps), vec3_to_oct_with_border(sky_dir, params.sky_irradiance_border_size), 2.0).rgb; // Use second mipmap because we don't usually throw a lot of rays, so this compensates.
+			radiance = textureLod(sampler2D(dense_sky_irradiance, dense_sky_sampler), vec3_to_oct_with_border(sky_dir, params.sky_irradiance_border_size), 2.0).rgb * params.sky_energy;
 #endif
-		light *= params.sky_energy;
-	} else if (bool(params.sky_flags & SKY_FLAGS_MODE_COLOR)) {
-		light = params.sky_color_or_orientation;
-		light *= params.sky_energy;
-	} else {
-		light = vec3(0);
+		}
+
+		float x = ray_dir.x;
+		float y = ray_dir.y;
+		float zz = ray_dir.z;
+		float basis[DENSE_SH_COEFFICIENTS] = float[DENSE_SH_COEFFICIENTS](
+			0.2820947918,
+			0.4886025119 * y,
+			0.4886025119 * zz,
+			0.4886025119 * x,
+			1.0925484306 * x * y,
+			1.0925484306 * y * zz,
+			0.3153915653 * (3.0 * zz * zz - 1.0),
+			1.0925484306 * x * zz,
+			0.5462742153 * (x * x - y * y));
+		for (uint coefficient = 0u; coefficient < DENSE_SH_COEFFICIENTS; coefficient++) {
+			sh_sample[coefficient] = radiance * basis[coefficient] * 12.566370614359172 / float(max(params.dense_rays_per_update, 1u));
+		}
 	}
 
-	memoryBarrierShared();
+	for (uint coefficient = 0u; coefficient < DENSE_SH_COEFFICIENTS; coefficient++) {
+		dense_shared_samples[lane][coefficient] = sh_sample[coefficient];
+	}
 	barrier();
-
-	// Plot the light to the octahedron using bilinear filtering
-#ifdef TRACE_SUBPIXEL
-	sample_ofs = sample_ofs * 2.0 - 1.0;
-	ivec2 bilinear_base = ivec2(1) + local_pos - mix(ivec2(0), ivec2(1), lessThan(sample_ofs, vec2(0)));
-	vec2 blend = mix(sample_ofs, 1.0 + sample_ofs, lessThan(sample_ofs, vec2(0)));
-	for (int i = 0; i < 2; i++) {
-		float i_w = i == 0 ? 1.0 - blend.y : blend.y;
-		for (int j = 0; j < 2; j++) {
-			float j_w = j == 0 ? 1.0 - blend.x : blend.x;
-			uint wrap_neighbour = probe_lookup.wrap_neighbours[(bilinear_base.y + i) * (LIGHTPROBE_OCT_SIZE + 2) + (bilinear_base.x + j)];
-			ivec2 write_to = ivec2(wrap_neighbour & 0xFFFF, wrap_neighbour >> 16);
-			int write_offset = write_to.y * LIGHTPROBE_OCT_SIZE + write_to.x;
-			float write_weight = i_w * j_w;
-
-			uvec3 lightu = uvec3(clamp((light * write_weight) * float(1 << FP_BITS), 0, float(FP_MAX)));
-			atomicAdd(neighbours_accum[write_offset].r, lightu.r);
-			atomicAdd(neighbours_accum[write_offset].g, lightu.g);
-			atomicAdd(neighbours_accum[write_offset].b, lightu.b);
-		}
-	}
-#else
-
-	neighbors[probe_index] = light;
-#endif
-
-	if (!cache_valid) {
-		cache_entry = CACHE_IS_VALID;
-		// Determine the side of the cascade box this ray exited through, this is important for invalidation purposes.
-
-		vec3 unit_pos = ray_pos - cascades.data[params.cascade].offset;
-		unit_pos *= cascades.data[params.cascade].to_cell;
-
-		vec3 t0 = -unit_pos / ray_dir;
-		vec3 t1 = (vec3(params.grid_size) - unit_pos) / ray_dir;
-		vec3 tmax = max(t0, t1);
-
-		uint axis;
-		float m;
-		if (tmax.x < tmax.y) {
-			axis = 0;
-			m = tmax.x;
-		} else {
-			axis = 1;
-			m = tmax.y;
-		}
-		if (tmax.z < m) {
-			axis = 2;
-		}
-
-		cache_entry |= axis << 27; // Misses must also observe scrolling on their exit axis.
-		if (hit) {
-			uvec3 ucell = (uvec3(hit_cell) & uvec3(0xFF)) << uvec3(0, 8, 16);
-			cache_entry |= CACHE_IS_HIT | ucell.x | ucell.y | ucell.z | (uint(min(7, hit_cascade)) << 24);
-
-			uint region_version = imageLoad(region_versions, (hit_cell / REGION_SIZE) + ivec3(0, hit_cascade * (params.grid_size.y / REGION_SIZE), 0)).r;
-
-			imageStore(ray_hit_cache_version, cache_texture_pos, uvec4(region_version));
-		}
-
-		imageStore(ray_hit_cache, cache_texture_pos, uvec4(cache_entry));
-	}
-
-	groupMemoryBarrier();
-	barrier();
-
-#ifdef TRACE_SUBPIXEL
-	light = vec3(neighbours_accum[probe_index]) / float(1 << FP_BITS);
-#else
-	light = neighbors[probe_index];
-#endif
-
-	if (params.history_mode == 0u) {
-		uint light_rgbe = rgbe_encode(light);
-
-		ivec3 ma_pos = ivec3(cache_texture_pos.xy * ivec2(3, 1), params.cascade);
-
-		uvec3 moving_average = uvec3(
-				imageLoad(lightprobe_moving_average, ma_pos + ivec3(0, 0, 0)).r,
-				imageLoad(lightprobe_moving_average, ma_pos + ivec3(1, 0, 0)).r,
-				imageLoad(lightprobe_moving_average, ma_pos + ivec3(2, 0, 0)).r);
-
-		uvec3 prev_val = rgbe_decode_fp(imageLoad(lightprobe_moving_average_history, cache_texture_pos).r, FP_BITS);
-
-		moving_average -= prev_val;
-		uvec3 new_val = rgbe_decode_fp(light_rgbe, FP_BITS); // Round trip to ensure integer consistency
-		float lighting_response = 0.0;
-		if (params.history_response > 0.0) {
-			// Compare the same ray phase to detect lighting changes at a cached endpoint.
-			vec3 signal_delta = abs(vec3(new_val) - vec3(prev_val));
-			vec3 signal_threshold = max(max(vec3(new_val), vec3(prev_val)) * 0.2, vec3(16.0));
-			vec3 relative_delta = signal_delta / signal_threshold;
-			float peak_delta = max(relative_delta.x, max(relative_delta.y, relative_delta.z));
-			if (peak_delta > 1.0) {
-				atomicOr(probe_lighting_changed, 1u);
+	if (lane == 0u) {
+		float old_weight = imageLoad(dense_sh_data, dense_texel + ivec3(DENSE_SH_COEFFICIENTS, 0, 0)).x;
+		float sample_count = float(max(params.dense_rays_per_update, 1u));
+		float blend = sample_count / max(old_weight + sample_count, 1.0);
+		for (uint coefficient = 0u; coefficient < DENSE_SH_COEFFICIENTS; coefficient++) {
+			vec3 sample_value = vec3(0.0);
+			for (uint sample_index = 0u; sample_index < 4u; sample_index++) {
+				sample_value += dense_shared_samples[sample_index][coefficient];
 			}
-			float current_weight = 1.0 / float(params.history_size);
-			float response_limit = max(params.history_response - current_weight, 0.0) / max(1.0 - current_weight, 1e-6);
-			lighting_response = response_limit * smoothstep(1.0, 3.0, peak_delta);
+			vec4 previous = imageLoad(dense_sh_data, dense_texel + ivec3(int(coefficient), 0, 0));
+			imageStore(dense_sh_data, dense_texel + ivec3(int(coefficient), 0, 0), vec4(clamp(mix(previous.rgb, sample_value, blend), vec3(-65504.0), vec3(65504.0)), 1.0));
 		}
-		moving_average += new_val;
-
-		imageStore(lightprobe_moving_average_history, cache_texture_pos, uvec4(light_rgbe));
-
-		imageStore(lightprobe_moving_average, ma_pos + ivec3(0, 0, 0), uvec4(moving_average.r));
-		imageStore(lightprobe_moving_average, ma_pos + ivec3(1, 0, 0), uvec4(moving_average.g));
-		imageStore(lightprobe_moving_average, ma_pos + ivec3(2, 0, 0), uvec4(moving_average.b));
-
-		moving_average /= params.history_size;
-		if (lighting_response > 0.0) {
-			moving_average = uvec3(mix(vec3(moving_average), vec3(new_val), lighting_response));
-		}
-
-		if (params.store_ambient_texture) {
-			atomicAdd(ambient_accum.r, moving_average.r);
-			atomicAdd(ambient_accum.g, moving_average.g);
-			atomicAdd(ambient_accum.b, moving_average.b);
-		}
-
-		light = vec3(moving_average) / float(1 << FP_BITS);
-	} else {
-		ivec3 history_pos = ivec3(cache_texture_pos.xy, params.cascade);
-		vec3 previous = rgbe_decode(imageLoad(lightprobe_moving_average_history, history_pos).r);
-		light = mix(previous, light, 2.0 / float(params.history_size + 1));
-		imageStore(lightprobe_moving_average_history, history_pos, uvec4(rgbe_encode(light)));
-		if (params.store_ambient_texture) {
-			uvec3 ambient = uvec3(clamp(light * float(1 << FP_BITS), 0.0, float(FP_MAX)));
-			atomicAdd(ambient_accum.r, ambient.r);
-			atomicAdd(ambient_accum.g, ambient.g);
-			atomicAdd(ambient_accum.b, ambient.b);
-		}
+		imageStore(dense_sh_data, dense_texel + ivec3(DENSE_SH_COEFFICIENTS, 0, 0), vec4(min(old_weight + sample_count, float(params.dense_history_max_weight)), 0.0, 0.0, 1.0));
 	}
-	neighbors[probe_index] = light;
-
-	groupMemoryBarrier();
-	barrier();
-
-	// Compute specular, diffuse, ambient
-	if (probe_index == 0u) {
-		uint remaining = forced_update > 0u ? forced_update - 1u : 0u;
-		if (probe_lighting_changed != 0u) {
-			remaining = max(remaining, 2u);
-		}
-		imageStore(lightprobe_update_frames, probe_texture_pos, uvec4(((frame + 1u) & FRAME_MASK) | (remaining << FORCE_UPDATE_SHIFT)));
-	}
-
-	vec3 diffuse_light = vec3(0);
-	vec3 specular_light = light;
-
-	for (uint i = 0; i < neighbour_max_weights; i++) {
-		uint n = probe_lookup.neighbour_weights[probe_index * neighbour_max_weights + i];
-		uint index = n >> 16;
-		float weight = float(n & 0xFFFF) / float(0xFFFF);
-		diffuse_light += neighbors[index] * weight;
-	}
-
-	ivec3 store_texture_pos = ivec3(probe_texture_pos.xy * (LIGHTPROBE_OCT_SIZE + 2) + ivec2(1), probe_texture_pos.z);
-	store_probe_tile(store_texture_pos, local_pos, uvec2(rgbe_encode(diffuse_light), rgbe_encode(specular_light)));
-
-	if (params.store_ambient_texture && probe_index == 0) {
-		vec3 ambient_light = vec3(ambient_accum) / float(1 << FP_BITS);
-		ambient_light /= LIGHTPROBE_OCT_SIZE * LIGHTPROBE_OCT_SIZE;
-		imageStore(lightprobe_ambient_tex, ivec3(probe_texture_pos.xy, params.cascade), vec4(ambient_light, 1));
-	}
-
-#endif
-
-#ifdef MODE_FILTER
-
-	ivec2 pos = ivec2(gl_WorkGroupID.xy);
-	ivec2 local_pos = ivec2(gl_LocalInvocationID.xy);
-
-	ivec3 probe_cell;
-	probe_cell.x = pos.x;
-	probe_cell.y = pos.y % params.probe_axis_size.y;
-	probe_cell.z = pos.y / params.probe_axis_size.y;
-
-	ivec3 probe_world_pos = params.world_offset + probe_cell;
-
-	ivec3 probe_scroll_pos = hddagi_wrap_probe(probe_world_pos, params.probe_axis_size);
-	ivec3 probe_base_pos = ivec3((probe_scroll_pos.xy + ivec2(0, probe_scroll_pos.z * params.probe_axis_size.y)), params.cascade);
-
-	bool geom_proximity = imageLoad(lightprobe_geometry_proximity, probe_base_pos).r > 0.5;
-	bool cam_visibility = imageLoad(lightprobe_camera_visibility, probe_base_pos).r > 0.5;
-
-	ivec3 probe_texture_pos = ivec3(probe_base_pos.xy * (LIGHTPROBE_OCT_SIZE + 2) + ivec2(1), probe_base_pos.z);
-	ivec3 probe_read_pos = probe_texture_pos + ivec3(local_pos, 0);
-
-	vec4 light;
-	light.rgb = rgbe_decode(imageLoad(lightprobe_src_diffuse_data, probe_read_pos).r);
-	light.a = 1.0;
-
-	if (geom_proximity && cam_visibility) {
-		// Only filter if there is geom proximity and probe is visible by camera.
-
-		uint neighbour_visibility = imageLoad(lightprobe_neighbours, probe_base_pos).r;
-
-		for (int i = 0; i < 6; i++) {
-			float visibility = ((neighbour_visibility >> (i * 4)) & 0xF) / float(0xF);
-			if (visibility == 0.0) {
-				continue; // un-neighboured
-			}
-
-			ivec3 neighbour_probe = probe_cell + hddagi_axis_direction(uint(i));
-			if (any(lessThan(neighbour_probe, ivec3(0))) || any(greaterThanEqual(neighbour_probe, params.probe_axis_size))) {
-				continue; // Outside range.
-			}
-
-			ivec3 probe_world_pos2 = params.world_offset + neighbour_probe;
-			ivec3 probe_scroll_pos2 = hddagi_wrap_probe(probe_world_pos2, params.probe_axis_size);
-			ivec3 probe_base_pos2 = ivec3((probe_scroll_pos2.xy + ivec2(0, probe_scroll_pos2.z * params.probe_axis_size.y)), params.cascade);
-
-			ivec3 probe_texture_pos2 = ivec3(probe_base_pos2.xy * (LIGHTPROBE_OCT_SIZE + 2) + ivec2(1), probe_base_pos2.z);
-			ivec3 probe_read_pos2 = probe_texture_pos2 + ivec3(local_pos, 0);
-
-			vec4 light2;
-			light2.rgb = rgbe_decode(imageLoad(lightprobe_src_diffuse_data, probe_read_pos2).r);
-			light2.a = 1.0;
-
-			light += light2 * 0.7 * visibility;
-		}
-		light.rgb /= light.a;
-	}
-
-	store_probe_tile(probe_texture_pos, local_pos, uvec2(rgbe_encode(light.rgb), 0u));
-
+	return;
 #endif
 
 #ifdef MODE_CAMERA_VISIBILITY

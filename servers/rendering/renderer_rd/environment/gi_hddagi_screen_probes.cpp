@@ -181,7 +181,7 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 	const auto importance_trace_mode = candidate_count > 1 ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_IMPORTANCE_MULTISAMPLE : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_TRACE_GUIDED;
 	const bool importance_requested = GLOBAL_GET_CACHED(bool, "rendering/global_illumination/hddagi/screen_probe_importance_sampling");
 	const bool guide_available = probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_GUIDE].is_valid() && probe_pipelines[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE_GUIDED].is_valid();
-	const bool importance_sampling = importance_requested && hddagi->get_lightprobe_specular_texture().is_valid() && probe_pipelines[importance_trace_mode].is_valid() && (candidate_count > 1 || guide_available);
+	const bool importance_sampling = importance_requested && hddagi->active_radiance_data.is_valid() && hddagi->dense_sh_data.is_valid() && probe_pipelines[importance_trace_mode].is_valid() && (candidate_count > 1 || guide_available);
 	const bool guided = importance_sampling && candidate_count == 1;
 	const bool combined_trace = importance_sampling && candidate_count > 1;
 	const auto accumulate_mode = guided ? HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE_GUIDED : HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_ACCUMULATE;
@@ -764,6 +764,10 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 13, velocity));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 16, previous_color));
 		directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 17, previous_depth));
+		if (importance_sampling) {
+			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, hddagi->active_radiance_data));
+			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 34, hddagi->active_slot_map_buffer));
+		}
 
 		LocalVector<RD::Uniform> &history_uniforms = combined_trace ? directional_trace_uniforms : accumulate_uniforms;
 		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 12, previous_directional_radiance));
@@ -774,7 +778,9 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 			history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 30, directional_irradiance));
 			LocalVector<RD::Uniform> guide_uniforms(history_uniforms);
 			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_UNIFORM_BUFFER, 7, hddagi_ubo));
-			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 27, hddagi->get_lightprobe_specular_texture()));
+			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 33, hddagi->active_radiance_data));
+			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_STORAGE_BUFFER, 34, hddagi->active_slot_map_buffer));
+			guide_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 35, hddagi->dense_sh_data));
 			guide_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[HDDAGIShader::SCREEN_PROBE_MODE_DIRECTIONAL_GUIDE], 0, guide_uniforms);
 		}
 		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 24, directional_lighting_response));
@@ -783,7 +789,6 @@ void GI::process_hddagi_screen_probes(const RenderDataRD *p_render_data, const R
 		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 28, receiver_luminance));
 		history_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_IMAGE, 29, receiver_geometry));
 		if (combined_trace) {
-			directional_trace_uniforms.push_back(RD::Uniform(RD::UNIFORM_TYPE_TEXTURE, 27, hddagi->get_lightprobe_specular_texture()));
 		} else {
 			accumulate_sets[v] = uniform_set_cache->get_cache_vec(probe_shaders[accumulate_mode], 0, accumulate_uniforms);
 		}

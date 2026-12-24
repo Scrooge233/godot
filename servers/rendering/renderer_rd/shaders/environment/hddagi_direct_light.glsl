@@ -78,7 +78,60 @@ layout(set = 0, binding = 8, std140) buffer restrict readonly Lights {
 lights;
 
 #ifndef MODE_PROCESS_STATIC
-layout(set = 0, binding = 9) uniform texture2DArray lightprobe_texture;
+layout(set = 0, binding = 12) uniform texture2DArray dense_sh_texture;
+#endif
+
+#ifndef MODE_PROCESS_STATIC
+vec3 hddagi_dense_sh_hemisphere_sample(ivec2 tile, int cascade, vec3 surface_normal, vec3 surface_to_probe) {
+	const uint sample_count = 16u;
+	vec3 coefficients[9];
+	for (int coefficient = 0; coefficient < 9; coefficient++) {
+		coefficients[coefficient] = texelFetch(sampler2DArray(dense_sh_texture, linear_sampler), ivec3(tile + ivec2(coefficient, 0), cascade), 0).rgb;
+	}
+
+	vec3 helper = abs(surface_normal.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(0.0, 1.0, 0.0);
+	vec3 tangent = normalize(cross(helper, surface_normal));
+	vec3 bitangent = cross(surface_normal, tangent);
+	vec3 connection_direction = dot(surface_to_probe, surface_to_probe) > 1e-8 ? normalize(surface_to_probe) : surface_normal;
+	vec3 radiance_sum = vec3(0.0);
+
+	for (uint sample_index = 0u; sample_index < sample_count; sample_index++) {
+		// Deterministic Hammersley-style cosine hemisphere sample around the
+		// original surface normal. The connection direction clips this hemisphere
+		// per probe, preserving directional relation without an extra scalar bias.
+		float u = (float(sample_index) + 0.5) / float(sample_count);
+		float v = fract(float(sample_index) * 0.6180339887498948 + 0.5 / float(sample_count));
+		float radius = sqrt(u);
+		float phi = 6.283185307179586 * v;
+		vec3 direction = normalize(tangent * (radius * cos(phi)) + bitangent * (radius * sin(phi)) + surface_normal * sqrt(max(0.0, 1.0 - u)));
+		if (dot(direction, connection_direction) <= 0.0) {
+			continue;
+		}
+
+		float x = direction.x;
+		float y = direction.y;
+		float z = direction.z;
+		float basis[9] = float[9](
+				0.2820947918,
+				0.4886025119 * y,
+				0.4886025119 * z,
+				0.4886025119 * x,
+				1.0925484306 * x * y,
+				1.0925484306 * y * z,
+				0.3153915653 * (3.0 * z * z - 1.0),
+				1.0925484306 * x * z,
+				0.5462742153 * (x * x - y * y));
+		vec3 radiance = vec3(0.0);
+		for (int coefficient = 0; coefficient < 9; coefficient++) {
+			radiance += coefficients[coefficient] * basis[coefficient];
+		}
+		radiance_sum += max(radiance, vec3(0.0));
+	}
+
+	// Keep the rejected fraction: this estimates the SH radiance over the
+	// intersection of the receiver hemisphere and the probe-connection hemisphere.
+	return radiance_sum / float(sample_count);
+}
 #endif
 
 #ifdef MODE_PROCESS_DYNAMIC
@@ -236,8 +289,6 @@ void main() {
 #else
 	vec3 emission = rgbe_decode(process_voxels.data[voxel_index].emission);
 #endif
-	uint occlusionu = process_voxels.data[voxel_index].occlusion;
-
 	int cascade = params.cascade;
 
 	vec3 light_accum = vec3(0.0);
@@ -247,33 +298,31 @@ void main() {
 
 	if (params.bounce_feedback > 0.001) {
 		vec3 feedback = albedo * params.bounce_feedback;
-		ivec3 base_probe = hddagi_wrap_probe(cascades.data[cascade].region_world_offset + positioni / params.probe_cell_size, params.probe_axis_size);
-		ivec3 next_probe = base_probe + 1;
-		next_probe = mix(next_probe, ivec3(0), equal(next_probe, params.probe_axis_size));
-		vec3 probe_fraction = fract((vec3(positioni) + 0.5) / float(params.probe_cell_size));
-		vec2 probe_tex_to_uv = 1.0 / vec2((LIGHTPROBE_OCT_SIZE + 2) * params.probe_axis_size.x, (LIGHTPROBE_OCT_SIZE + 2) * params.probe_axis_size.y * params.probe_axis_size.z);
-
-		float weight_sum = 0.0;
+		ivec3 dense_probe_axis = params.grid_size / 4 + ivec3(1);
+		vec3 dense_position = (vec3(positioni) + 0.5) / 4.0;
+		ivec3 dense_base = ivec3(floor(dense_position));
+		vec3 dense_fraction = fract(dense_position);
+		vec3 dense_accum = vec3(0.0);
+		float dense_weight_sum = 0.0;
 		for (int i = 0; i < 8; i++) {
-			float weight = float((occlusionu >> (i * 4)) & 0xF);
-			if (weight == 0.0) {
+			ivec3 corner = (ivec3(i) >> ivec3(0, 1, 2)) & 1;
+			float weight = (corner.x == 0 ? 1.0 - dense_fraction.x : dense_fraction.x) *
+					(corner.y == 0 ? 1.0 - dense_fraction.y : dense_fraction.y) *
+					(corner.z == 0 ? 1.0 - dense_fraction.z : dense_fraction.z);
+			vec3 surface_to_probe = (vec3(corner) - dense_fraction) * vec3(1.0, 1.0 / params.y_mult, 1.0);
+			ivec3 probe = hddagi_wrap_probe(cascades.data[cascade].region_world_offset * 2 + dense_base + corner, dense_probe_axis);
+			ivec2 tile = ivec2(probe.x * 10, probe.y + probe.z * dense_probe_axis.y);
+			ivec3 metadata_position = ivec3(tile + ivec2(9, 0), cascade);
+			if (texelFetch(sampler2DArray(dense_sh_texture, linear_sampler), metadata_position, 0).x <= 0.0) {
 				continue;
 			}
-			ivec3 corner = (ivec3(i) >> ivec3(0, 1, 2)) & 1;
-			vec3 to_probe = vec3(corner) - probe_fraction;
-			vec3 trilinear = 1.0 - abs(to_probe);
-			to_probe.y /= params.y_mult;
-			weight *= trilinear.x * trilinear.y * trilinear.z * max(0.005, dot(normal, normalize(to_probe)));
-			ivec3 probe = mix(base_probe, next_probe, bvec3(corner));
-			ivec2 tex_pos = probe.xy + ivec2(0, probe.z * params.probe_axis_size.y);
-			vec2 tex_uv = vec2(ivec2(tex_pos * (LIGHTPROBE_OCT_SIZE + 2) + ivec2(1))) + normal_oct * float(LIGHTPROBE_OCT_SIZE);
-			tex_uv *= probe_tex_to_uv;
-			vec3 light = texture(sampler2DArray(lightprobe_texture, linear_sampler), vec3(tex_uv, float(params.cascade))).rgb;
-			light_accum += light * weight;
-			weight_sum += weight;
+			vec3 irradiance_over_pi = hddagi_dense_sh_hemisphere_sample(tile, cascade, normal, surface_to_probe);
+			dense_accum += irradiance_over_pi * weight;
+			dense_weight_sum += weight;
 		}
-
-		light_accum *= feedback / max(weight_sum, 1e-8);
+		if (dense_weight_sum > 1e-5) {
+			light_accum += dense_accum / dense_weight_sum * feedback;
+		}
 	}
 #endif
 
